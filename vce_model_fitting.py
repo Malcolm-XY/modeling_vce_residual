@@ -9,7 +9,6 @@ import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 
-from scipy.ndimage import gaussian_filter
 from scipy.optimize import differential_evolution
 
 import feature_engineering
@@ -22,7 +21,7 @@ def prune_ci(ci, normalize_method='minmax', transform_method='boxcox'):
     ci = feature_engineering.normalize_matrix(ci, normalize_method)
     return ci
 
-# %% Compute CM, get CI as Agent of GCM and RCM
+# %% Compute CM, get CI as Proxy of GCM and RCM
 from utils import utils_feature_loading, utils_visualization
 def preprocessing_cm_global_averaged(cm_global_averaged, coordinates):
     # Global averaged connectivity matrix; For subsquent fitting computation
@@ -101,549 +100,101 @@ def prepare_target_and_inputs(feature='pcc', ranking_method='label_driven_mi_1_5
     return electrodes, ci_target_smooth, distance_matrix, cm_global_averaged
 
 # Here utilized VCE Model/FM=M(DM) Model
-def compute_ci_fitting(method, params_dict, distance_matrix, connectivity_matrix, RCM='differ'):
-    """
-    Compute ci_fitting based on selected RCM method: differ, linear, or linear_ratio.
-    """
-    RCM = RCM.lower()
-
+def compute_ci_fitting(method, params_dict, distance_matrix, connectivity_matrix):
     # Step 1: Calculate FM
-    factor_matrix = vce_modeling.compute_volume_conduction_factors_advanced_model(distance_matrix, method, params_dict)
-    
-    # *************************** here may should be revised 20250508
-    factor_matrix = feature_engineering.normalize_matrix(factor_matrix)
+    factor_matrix = vce_modeling.compute_volume_conduction_factor_matrix(distance_matrix, method, params_dict)
 
     # Step 2: Calculate RCM
     cm, fm = connectivity_matrix, factor_matrix
-    e = 1e-6  # Small value to prevent division by zero
 
-    if RCM == 'differ':
-        cm_recovered = cm - fm
-    elif RCM == 'linear':
-        scale_a = params_dict.get('scale_a', 1.0)
-        cm_recovered = cm + scale_a * fm
-    elif RCM == 'linear_ratio':
-        scale_a = params_dict.get('scale_a', 1.0)
-        scale_b = params_dict.get('scale_b', 1.0)
-        cm_recovered = cm + scale_a * fm + scale_b * cm / (gaussian_filter(fm, sigma=1) + e)
-    else:
-        raise ValueError(f"Unsupported RCM mode: {RCM}")
+    scale_a = params_dict.get('scale_a', 1.0)
+    cm_recovered = cm + scale_a * fm
 
     # Step 3: Normalize RCM
     cm_recovered = feature_engineering.normalize_matrix(cm_recovered)
 
     # Step 4: Compute CI
-    global ci_fitting
     ci_fitting = np.mean(cm_recovered, axis=0)
     ci_fitting = prune_ci(ci_fitting)
 
     return ci_fitting
 
 # %% Optimization
-def optimize_and_store(method, loss_fn, bounds, param_keys, distance_matrix, connectivity_matrix, RCM='differ'):
-    res = differential_evolution(loss_fn, bounds=bounds, strategy='best1bin', maxiter=1000)
-    params = dict(zip(param_keys, res.x))
-    
-    result = {'params': params, 'loss': res.fun}
-    ci_fitting = compute_ci_fitting(method, params, distance_matrix, connectivity_matrix, RCM)
-    
-    return result, ci_fitting
-
-def loss_fn_template(method_name, param_dict_fn, ci_target, distance_matrix, connectivity_matrix, RCM):
-    def loss_fn(params):
-        loss = np.mean((compute_ci_fitting(method_name, param_dict_fn(params), distance_matrix, connectivity_matrix, RCM) - ci_target) ** 2)
-        return loss
-    return loss_fn
-
 class FittingConfig:
     """
     Configuration for fitting models.
-    Provides param_names, bounds, and automatic param_func.
+    Provides param_keys, bounds, and automatic param_func.
     """
     
     @staticmethod
-    def get_config(model_type: str, recovery_type: str):
-        """
-        Get the config dictionary based on model type and recovery type.
-    
-        Args:
-            model_type (str): 'basic' or 'advanced'
-            recovery_type (str): 'differ', 'linear', or 'linear_ratio'
-    
-        Returns:
-            dict: Corresponding config dictionary
-    
-        Raises:
-            ValueError: If input type is invalid
-        """
-        model_type = model_type.lower()
-        recovery_type = recovery_type.lower()
-    
-        if model_type == 'basic' and recovery_type == 'differ':
-            return FittingConfig.config_basic_model_differ_recovery
-        elif model_type == 'advanced' and recovery_type == 'differ':
-            return FittingConfig.config_advanced_model_differ_recovery
-        elif model_type == 'basic' and recovery_type == 'linear':
-            return FittingConfig.config_basic_model_linear_recovery
-        elif model_type == 'advanced' and recovery_type == 'linear':
-            return FittingConfig.config_advanced_model_linear_recovery
-        elif model_type == 'basic' and recovery_type == 'linear_ratio':
-            return FittingConfig.config_basic_model_linear_ratio_recovery
-        elif model_type == 'advanced' and recovery_type == 'linear_ratio':
-            return FittingConfig.config_advanced_model_linear_ratio_recovery
-        else:
-            raise ValueError(f"Invalid model_type '{model_type}' or recovery_type '{recovery_type}'")
+    def get_config():
+        
+        return FittingConfig.config_dmrc
     
     @staticmethod
-    def make_param_func(param_names):
-        """Auto-generate param_func based on param_names."""
-        return lambda p: {name: p[i] for i, name in enumerate(param_names)}
+    def make_param_func(param_keys):
+        """Auto-generate param_func based on param_keys."""
+        return lambda p: {name: p[index] for index, name in enumerate(param_keys)}
 
-    config_basic_model_differ_recovery = {
+    config_dmrc = {
         'Exponential': {
-            'param_names': ['sigma'],
-            'bounds': [(0.1, 20.0)],
-        },
-        'Gaussian': {
-            'param_names': ['sigma'],
-            'bounds': [(0.1, 20.0)],
-        },
-        'Inverse': {
-            'param_names': ['sigma', 'alpha'],
-            'bounds': [(0.1, 20.0), (0.1, 5.0)],
-        },
-        'Power_Law': {
-            'param_names': ['alpha'],
-            'bounds': [(0.1, 10.0)],
+            'param_keys': ['sigma', 'scale_a'],
+            'param_bounds': [(0.1, 20.0), (-1.0, 1.0)],
         },
         'Rational_Quadratic': {
-            'param_names': ['sigma', 'alpha'],
-            'bounds': [(0.1, 20.0), (0.1, 10.0)],
+            'param_keys': ['sigma', 'alpha', 'scale_a'],
+            'param_bounds': [(0.1, 20.0), (0.1, 10.0), (-1.0, 1.0)],
         },
         'Generalized_Gaussian': {
-            'param_names': ['sigma', 'beta'],
-            'bounds': [(0.1, 20.0), (0.1, 5.0)],
+            'param_keys': ['sigma', 'beta', 'scale_a'],
+            'param_bounds': [(0.1, 20.0), (0.1, 5.0), (-1.0, 1.0)],
         },
         'Sigmoid': {
-            'param_names': ['mu', 'beta'],
-            'bounds': [(0.1, 10.0), (0.1, 5.0)],
+            'param_keys': ['mu', 'beta', 'scale_a'],
+            'param_bounds': [(0.1, 10.0), (0.1, 5.0), (-1.0, 1.0)],
         },
     }
-
-    config_advanced_model_differ_recovery = {
-        'Exponential': {
-            'param_names': ['sigma', 'deviation', 'offset'],
-            'bounds': [(0.1, 20.0), (-1.0, 1.0), (-1.0, 1.0)],
-        },
-        'Gaussian': {
-            'param_names': ['sigma', 'deviation', 'offset'],
-            'bounds': [(0.1, 20.0), (-1.0, 1.0), (-1.0, 1.0)],
-        },
-        'Inverse': {
-            'param_names': ['sigma', 'alpha', 'deviation', 'offset'],
-            'bounds': [(0.1, 20.0), (0.1, 5.0), (1e-6, 1.0), (-1.0, 1.0)],
-        },
-        'Power_Law': {
-            'param_names': ['alpha', 'deviation', 'offset'],
-            'bounds': [(0.1, 10.0), (1e-6, 1.0), (-1.0, 1.0)],
-        },
-        'Rational_Quadratic': {
-            'param_names': ['sigma', 'alpha', 'deviation', 'offset'],
-            'bounds': [(0.1, 20.0), (0.1, 10.0), (-1.0, 1.0), (-1.0, 1.0)],
-        },
-        'Generalized_Gaussian': {
-            'param_names': ['sigma', 'beta', 'deviation', 'offset'],
-            'bounds': [(0.1, 20.0), (0.1, 5.0), (1e-6, 1.0), (-1.0, 1.0)],
-        },
-        'Sigmoid': {
-            'param_names': ['mu', 'beta', 'deviation', 'offset'],
-            'bounds': [(0.1, 10.0), (0.1, 5.0), (-1.0, 1.0), (-1.0, 1.0)],
-        },
-    }
-
-    config_basic_model_linear_recovery = {
-        'Exponential': {
-            'param_names': ['sigma', 'scale_a'],
-            'bounds': [(0.1, 20.0), (-1.0, 1.0)],
-        },
-        'Rational_Quadratic': {
-            'param_names': ['sigma', 'alpha', 'scale_a'],
-            'bounds': [(0.1, 20.0), (0.1, 10.0), (-1.0, 1.0)],
-        },
-        'Generalized_Gaussian': {
-            'param_names': ['sigma', 'beta', 'scale_a'],
-            'bounds': [(0.1, 20.0), (0.1, 5.0), (-1.0, 1.0)],
-        },
-        'Sigmoid': {
-            'param_names': ['mu', 'beta', 'scale_a'],
-            'bounds': [(0.1, 10.0), (0.1, 5.0), (-1.0, 1.0)],
-        },
-    }
-
-    config_advanced_model_linear_recovery = {
-        'Exponential': {
-            'param_names': ['sigma', 'deviation', 'offset', 'scale_a'],
-            'bounds': [(0.1, 20.0), (-1.0, 1.0), (-1.0, 1.0), (-1.0, 1.0)],
-        },
-        'Gaussian': {
-            'param_names': ['sigma', 'deviation', 'offset', 'scale_a'],
-            'bounds': [(0.1, 20.0), (-1.0, 1.0), (-1.0, 1.0), (-1.0, 1.0)],
-        },
-        'Inverse': {
-            'param_names': ['sigma', 'alpha', 'deviation', 'offset', 'scale_a'],
-            'bounds': [(0.1, 20.0), (0.1, 5.0), (1e-6, 1.0), (-1.0, 1.0), (-1.0, 1.0)],
-        },
-        'Power_Law': {
-            'param_names': ['alpha', 'deviation', 'offset', 'scale_a'],
-            'bounds': [(0.1, 10.0), (1e-6, 1.0), (-1.0, 1.0), (-1.0, 1.0)],
-        },
-        'Rational_Quadratic': {
-            'param_names': ['sigma', 'alpha', 'deviation', 'offset', 'scale_a'],
-            'bounds': [(0.1, 20.0), (0.1, 10.0), (-1.0, 1.0), (-1.0, 1.0), (-1.0, 1.0)],
-        },
-        'Generalized_Gaussian': {
-            'param_names': ['sigma', 'beta', 'deviation', 'offset', 'scale_a'],
-            'bounds': [(0.1, 20.0), (0.1, 5.0), (1e-6, 1.0), (-1.0, 1.0), (-1.0, 1.0)],
-        },
-        'Sigmoid': {
-            'param_names': ['mu', 'beta', 'deviation', 'offset', 'scale_a'],
-            'bounds': [(0.1, 10.0), (0.1, 5.0), (-1.0, 1.0), (-1.0, 1.0), (-1.0, 1.0)],
-        },
-    }
-
-    config_basic_model_linear_ratio_recovery = {
-        'Exponential': {
-            'param_names': ['sigma', 'scale_a', 'scale_b'],
-            'bounds': [(0.1, 20.0), (-1.0, 1.0), (0.01, 2.0)],
-        },
-        'Gaussian': {
-            'param_names': ['sigma', 'scale_a', 'scale_b'],
-            'bounds': [(0.1, 20.0), (-1.0, 1.0), (0.01, 2.0)],
-        },
-        'Inverse': {
-            'param_names': ['sigma', 'alpha', 'scale_a', 'scale_b'],
-            'bounds': [(0.1, 20.0), (0.1, 5.0), (-1.0, 1.0), (0.01, 2.0)],
-        },
-        'Power_Law': {
-            'param_names': ['alpha', 'scale_a', 'scale_b'],
-            'bounds': [(0.1, 10.0), (-1.0, 1.0), (0.01, 2.0)],
-        },
-        'Rational_Quadratic': {
-            'param_names': ['sigma', 'alpha', 'scale_a', 'scale_b'],
-            'bounds': [(0.1, 20.0), (0.1, 10.0), (-1.0, 1.0), (0.01, 2.0)],
-        },
-        'Generalized_Gaussian': {
-            'param_names': ['sigma', 'beta', 'scale_a', 'scale_b'],
-            'bounds': [(0.1, 20.0), (0.1, 5.0), (-1.0, 1.0), (0.01, 2.0)],
-        },
-        'Sigmoid': {
-            'param_names': ['mu', 'beta', 'scale_a', 'scale_b'],
-            'bounds': [(0.1, 10.0), (0.1, 5.0), (-1.0, 1.0), (0.01, 2.0)],
-        },
-    }
-
-    config_advanced_model_linear_ratio_recovery = {
-        'Exponential': {
-            'param_names': ['sigma', 'deviation', 'offset', 'scale_a', 'scale_b'],
-            'bounds': [(0.1, 20.0), (-1.0, 1.0), (-1.0, 1.0), (-1.0, 1.0), (0.01, 2.0)],
-        },
-        'Gaussian': {
-            'param_names': ['sigma', 'deviation', 'offset', 'scale_a', 'scale_b'],
-            'bounds': [(0.1, 20.0), (-1.0, 1.0), (-1.0, 1.0), (-1.0, 1.0), (0.01, 2.0)],
-        },
-        'Inverse': {
-            'param_names': ['sigma', 'alpha', 'deviation', 'offset', 'scale_a', 'scale_b'],
-            'bounds': [(0.1, 20.0), (0.1, 5.0), (1e-6, 1.0), (-1.0, 1.0), (-1.0, 1.0), (0.01, 2.0)],
-        },
-        'Power_Law': {
-            'param_names': ['alpha', 'deviation', 'offset', 'scale_a', 'scale_b'],
-            'bounds': [(0.1, 10.0), (1e-6, 1.0), (-1.0, 1.0), (-1.0, 1.0), (0.01, 2.0)],
-        },
-        'Rational_Quadratic': {
-            'param_names': ['sigma', 'alpha', 'deviation', 'offset', 'scale_a', 'scale_b'],
-            'bounds': [(0.1, 20.0), (0.1, 10.0), (-1.0, 1.0), (-1.0, 1.0), (-1.0, 1.0), (0.01, 2.0)],
-        },
-        'Generalized_Gaussian': {
-            'param_names': ['sigma', 'beta', 'deviation', 'offset', 'scale_a', 'scale_b'],
-            'bounds': [(0.1, 20.0), (0.1, 5.0), (1e-6, 1.0), (-1.0, 1.0), (-1.0, 1.0), (0.01, 2.0)],
-        },
-        'Sigmoid': {
-            'param_names': ['mu', 'beta', 'deviation', 'offset', 'scale_a', 'scale_b'],
-            'bounds': [(0.1, 10.0), (0.1, 5.0), (-1.0, 1.0), (-1.0, 1.0), (-1.0, 1.0), (0.01, 2.0)],
-        },
-    }
-
-class FittingConfig_:
-    """
-    Configuration for fitting models.
-    Provides param_names, bounds, and automatic param_func.
-    """
     
-    @staticmethod
-    def get_config(model_type: str, recovery_type: str):
-        """
-        Get the config dictionary based on model type and recovery type.
+def optimize_and_store(method, loss_fn, bounds, param_keys, distance_matrix, connectivity_matrix):
+    res = differential_evolution(loss_fn, bounds=bounds, strategy='best1bin', maxiter=1000)
     
-        Args:
-            model_type (str): 'basic' or 'advanced'
-            recovery_type (str): 'differ', 'linear', or 'linear_ratio'
+    params = dict(zip(param_keys, res.x))
+    result = {'params': params, 'loss': res.fun}
+    ci_fitting = compute_ci_fitting(method, params, distance_matrix, connectivity_matrix)
     
-        Returns:
-            dict: Corresponding config dictionary
-    
-        Raises:
-            ValueError: If input type is invalid
-        """
-        model_type = model_type.lower()
-        recovery_type = recovery_type.lower()
-    
-        if model_type == 'basic' and recovery_type == 'differ':
-            return FittingConfig.config_basic_model_differ_recovery
-        elif model_type == 'advanced' and recovery_type == 'differ':
-            return FittingConfig.config_advanced_model_differ_recovery
-        elif model_type == 'basic' and recovery_type == 'linear':
-            return FittingConfig.config_basic_model_linear_recovery
-        elif model_type == 'advanced' and recovery_type == 'linear':
-            return FittingConfig.config_advanced_model_linear_recovery
-        elif model_type == 'basic' and recovery_type == 'linear_ratio':
-            return FittingConfig.config_basic_model_linear_ratio_recovery
-        elif model_type == 'advanced' and recovery_type == 'linear_ratio':
-            return FittingConfig.config_advanced_model_linear_ratio_recovery
-        else:
-            raise ValueError(f"Invalid model_type '{model_type}' or recovery_type '{recovery_type}'")
-    
-    @staticmethod
-    def make_param_func(param_names):
-        """Auto-generate param_func based on param_names."""
-        return lambda p: {name: p[i] for i, name in enumerate(param_names)}
+    return result, ci_fitting
 
-    config_basic_model_differ_recovery = {
-        'Exponential': {
-            'param_names': ['sigma'],
-            'bounds': [(0.1, 20.0)],
-        },
-        'Gaussian': {
-            'param_names': ['sigma'],
-            'bounds': [(0.1, 20.0)],
-        },
-        'Inverse': {
-            'param_names': ['sigma', 'alpha'],
-            'bounds': [(0.1, 20.0), (0.1, 5.0)],
-        },
-        'Power_Law': {
-            'param_names': ['alpha'],
-            'bounds': [(0.1, 10.0)],
-        },
-        'Rational_Quadratic': {
-            'param_names': ['sigma', 'alpha'],
-            'bounds': [(0.1, 20.0), (0.1, 10.0)],
-        },
-        'Generalized_Gaussian': {
-            'param_names': ['sigma', 'beta'],
-            'bounds': [(0.1, 20.0), (0.1, 5.0)],
-        },
-        'Sigmoid': {
-            'param_names': ['mu', 'beta'],
-            'bounds': [(0.1, 10.0), (0.1, 5.0)],
-        },
-    }
+def loss_func(method_name, param_func, ci_target, distance_matrix, connectivity_matrix):
+    def loss_func_(params):
+        loss_ = np.mean((compute_ci_fitting(method_name, param_func(params), distance_matrix, connectivity_matrix) - ci_target) ** 2)
+        return loss_
+    return loss_func_
 
-    config_advanced_model_differ_recovery = {
-        'Exponential': {
-            'param_names': ['sigma', 'deviation', 'offset'],
-            'bounds': [(0.1, 20.0), (-1.0, 1.0), (-1.0, 1.0)],
-        },
-        'Gaussian': {
-            'param_names': ['sigma', 'deviation', 'offset'],
-            'bounds': [(0.1, 20.0), (-1.0, 1.0), (-1.0, 1.0)],
-        },
-        'Inverse': {
-            'param_names': ['sigma', 'alpha', 'deviation', 'offset'],
-            'bounds': [(0.1, 20.0), (0.1, 5.0), (1e-6, 1.0), (-1.0, 1.0)],
-        },
-        'Power_Law': {
-            'param_names': ['alpha', 'deviation', 'offset'],
-            'bounds': [(0.1, 10.0), (1e-6, 1.0), (-1.0, 1.0)],
-        },
-        'Rational_Quadratic': {
-            'param_names': ['sigma', 'alpha', 'deviation', 'offset'],
-            'bounds': [(0.1, 20.0), (0.1, 10.0), (-1.0, 1.0), (-1.0, 1.0)],
-        },
-        'Generalized_Gaussian': {
-            'param_names': ['sigma', 'beta', 'deviation', 'offset'],
-            'bounds': [(0.1, 20.0), (0.1, 5.0), (1e-6, 1.0), (-1.0, 1.0)],
-        },
-        'Sigmoid': {
-            'param_names': ['mu', 'beta', 'deviation', 'offset'],
-            'bounds': [(0.1, 10.0), (0.1, 5.0), (-1.0, 1.0), (-1.0, 1.0)],
-        },
-    }
-
-    config_basic_model_linear_recovery = {
-        'Exponential': {
-            'param_names': ['sigma', 'scale_a'],
-            'bounds': [(0.1, 20.0), (-1.0, 1.0)],
-        },
-        'Gaussian': {
-            'param_names': ['sigma', 'scale_a'],
-            'bounds': [(0.1, 20.0), (-1.0, 1.0)],
-        },
-        'Inverse': {
-            'param_names': ['sigma', 'alpha', 'scale_a'],
-            'bounds': [(0.1, 20.0), (0.1, 5.0), (-1.0, 1.0)],
-        },
-        'Power_Law': {
-            'param_names': ['alpha', 'scale_a'],
-            'bounds': [(0.1, 10.0), (-1.0, 1.0)],
-        },
-        'Rational_Quadratic': {
-            'param_names': ['sigma', 'alpha', 'scale_a'],
-            'bounds': [(0.1, 20.0), (0.1, 10.0), (-1.0, 1.0)],
-        },
-        'Generalized_Gaussian': {
-            'param_names': ['sigma', 'beta', 'scale_a'],
-            'bounds': [(0.1, 20.0), (0.1, 5.0), (-1.0, 1.0)],
-        },
-        'Sigmoid': {
-            'param_names': ['mu', 'beta', 'scale_a'],
-            'bounds': [(0.1, 10.0), (0.1, 5.0), (-1.0, 1.0)],
-        },
-    }
-
-    config_advanced_model_linear_recovery = {
-        'Exponential': {
-            'param_names': ['sigma', 'deviation', 'offset', 'scale_a'],
-            'bounds': [(0.1, 20.0), (-1.0, 1.0), (-1.0, 1.0), (-1.0, 1.0)],
-        },
-        'Gaussian': {
-            'param_names': ['sigma', 'deviation', 'offset', 'scale_a'],
-            'bounds': [(0.1, 20.0), (-1.0, 1.0), (-1.0, 1.0), (-1.0, 1.0)],
-        },
-        'Inverse': {
-            'param_names': ['sigma', 'alpha', 'deviation', 'offset', 'scale_a'],
-            'bounds': [(0.1, 20.0), (0.1, 5.0), (1e-6, 1.0), (-1.0, 1.0), (-1.0, 1.0)],
-        },
-        'Power_Law': {
-            'param_names': ['alpha', 'deviation', 'offset', 'scale_a'],
-            'bounds': [(0.1, 10.0), (1e-6, 1.0), (-1.0, 1.0), (-1.0, 1.0)],
-        },
-        'Rational_Quadratic': {
-            'param_names': ['sigma', 'alpha', 'deviation', 'offset', 'scale_a'],
-            'bounds': [(0.1, 20.0), (0.1, 10.0), (-1.0, 1.0), (-1.0, 1.0), (-1.0, 1.0)],
-        },
-        'Generalized_Gaussian': {
-            'param_names': ['sigma', 'beta', 'deviation', 'offset', 'scale_a'],
-            'bounds': [(0.1, 20.0), (0.1, 5.0), (1e-6, 1.0), (-1.0, 1.0), (-1.0, 1.0)],
-        },
-        'Sigmoid': {
-            'param_names': ['mu', 'beta', 'deviation', 'offset', 'scale_a'],
-            'bounds': [(0.1, 10.0), (0.1, 5.0), (-1.0, 1.0), (-1.0, 1.0), (-1.0, 1.0)],
-        },
-    }
-
-    config_basic_model_linear_ratio_recovery = {
-        'Exponential': {
-            'param_names': ['sigma', 'scale_a', 'scale_b'],
-            'bounds': [(0.1, 20.0), (-1.0, 1.0), (0.01, 2.0)],
-        },
-        'Gaussian': {
-            'param_names': ['sigma', 'scale_a', 'scale_b'],
-            'bounds': [(0.1, 20.0), (-1.0, 1.0), (0.01, 2.0)],
-        },
-        'Inverse': {
-            'param_names': ['sigma', 'alpha', 'scale_a', 'scale_b'],
-            'bounds': [(0.1, 20.0), (0.1, 5.0), (-1.0, 1.0), (0.01, 2.0)],
-        },
-        'Power_Law': {
-            'param_names': ['alpha', 'scale_a', 'scale_b'],
-            'bounds': [(0.1, 10.0), (-1.0, 1.0), (0.01, 2.0)],
-        },
-        'Rational_Quadratic': {
-            'param_names': ['sigma', 'alpha', 'scale_a', 'scale_b'],
-            'bounds': [(0.1, 20.0), (0.1, 10.0), (-1.0, 1.0), (0.01, 2.0)],
-        },
-        'Generalized_Gaussian': {
-            'param_names': ['sigma', 'beta', 'scale_a', 'scale_b'],
-            'bounds': [(0.1, 20.0), (0.1, 5.0), (-1.0, 1.0), (0.01, 2.0)],
-        },
-        'Sigmoid': {
-            'param_names': ['mu', 'beta', 'scale_a', 'scale_b'],
-            'bounds': [(0.1, 10.0), (0.1, 5.0), (-1.0, 1.0), (0.01, 2.0)],
-        },
-    }
-
-    config_advanced_model_linear_ratio_recovery = {
-        'Exponential': {
-            'param_names': ['sigma', 'deviation', 'offset', 'scale_a', 'scale_b'],
-            'bounds': [(0.1, 20.0), (-1.0, 1.0), (-1.0, 1.0), (-1.0, 1.0), (0.01, 2.0)],
-        },
-        'Gaussian': {
-            'param_names': ['sigma', 'deviation', 'offset', 'scale_a', 'scale_b'],
-            'bounds': [(0.1, 20.0), (-1.0, 1.0), (-1.0, 1.0), (-1.0, 1.0), (0.01, 2.0)],
-        },
-        'Inverse': {
-            'param_names': ['sigma', 'alpha', 'deviation', 'offset', 'scale_a', 'scale_b'],
-            'bounds': [(0.1, 20.0), (0.1, 5.0), (1e-6, 1.0), (-1.0, 1.0), (-1.0, 1.0), (0.01, 2.0)],
-        },
-        'Power_Law': {
-            'param_names': ['alpha', 'deviation', 'offset', 'scale_a', 'scale_b'],
-            'bounds': [(0.1, 10.0), (1e-6, 1.0), (-1.0, 1.0), (-1.0, 1.0), (0.01, 2.0)],
-        },
-        'Rational_Quadratic': {
-            'param_names': ['sigma', 'alpha', 'deviation', 'offset', 'scale_a', 'scale_b'],
-            'bounds': [(0.1, 20.0), (0.1, 10.0), (-1.0, 1.0), (-1.0, 1.0), (-1.0, 1.0), (0.01, 2.0)],
-        },
-        'Generalized_Gaussian': {
-            'param_names': ['sigma', 'beta', 'deviation', 'offset', 'scale_a', 'scale_b'],
-            'bounds': [(0.1, 20.0), (0.1, 5.0), (1e-6, 1.0), (-1.0, 1.0), (-1.0, 1.0), (0.01, 2.0)],
-        },
-        'Sigmoid': {
-            'param_names': ['mu', 'beta', 'deviation', 'offset', 'scale_a', 'scale_b'],
-            'bounds': [(0.1, 10.0), (0.1, 5.0), (-1.0, 1.0), (-1.0, 1.0), (-1.0, 1.0), (0.01, 2.0)],
-        },
-    }
-
-def fitting_model(model_type='basic', recovery_type='differ', ci_target=None, distance_matrix=None, connectivity_matrix=None):
-    """
-    Perform model fitting across multiple methods.
-
-    Args:
-        model_type (str): 'basic' or 'advanced'
-        recovery_type (str): 'differ', 'linear', 'linear_ratio'
-        ci_target (np.ndarray): Target feature vector
-        distance_matrix (np.ndarray): Distance matrix
-        connectivity_matrix (np.ndarray): Connectivity matrix
-
-    Returns:
-        results (dict): Optimized parameters and losses
-        cis_fitting (dict): Fitted CI vectors
-    """
-
+def fitting_model(ci_target=None, distance_matrix=None, connectivity_matrix=None):
     results, cis_fitting = {}, {}
 
     # Load fitting configuration
-    fitting_config = FittingConfig.get_config(model_type, recovery_type)
+    fitting_config = FittingConfig.get_config()
 
     for method, config in fitting_config.items():
         print(f"Fitting Method: {method}")
 
-        param_names = config['param_names']
-        bounds = config['bounds']
-        param_func = FittingConfig.make_param_func(param_names)
+        param_keys = config['param_keys']
+        param_bounds = config['param_bounds']
+        param_func = FittingConfig.make_param_func(param_keys)
 
         # Build loss function
-        loss_fn = loss_fn_template(method, param_func, ci_target, distance_matrix, connectivity_matrix, RCM=recovery_type)
+        loss_func_ = loss_func(method, param_func, ci_target, distance_matrix, connectivity_matrix)
 
         # Optimize
         try:
             results[method], cis_fitting[method] = optimize_and_store(
                 method,
-                loss_fn,
-                bounds,
-                param_names,
+                loss_func_,
+                param_bounds,
+                param_keys,
                 distance_matrix,
-                connectivity_matrix,
-                RCM=recovery_type
+                connectivity_matrix
             )
         except Exception as e:
             print(f"[{method.upper()}] Optimization failed: {e}")
@@ -660,15 +211,12 @@ def fitting_model(model_type='basic', recovery_type='differ', ci_target=None, di
 
 from collections import OrderedDict
 import os
-def fitting_model_best(model_type='basic', recovery_type='differ',
-                       ci_target=None, distance_matrix=None, connectivity_matrix=None, N_TRIALS=5):
+def fitting_model_batch(ci_target=None, distance_matrix=None, connectivity_matrix=None, N_TRIALS=5):
     """
     上位函数：循环运行 fitting_model，并输出试次内最佳优化结果（最低loss）。
     同时保留所有试次的完整结果。
 
     Args:
-        model_type (str): 'basic' or 'advanced'
-        recovery_type (str): 'differ', 'linear', 'linear_ratio'
         ci_target (np.ndarray): Target feature vector
         distance_matrix (np.ndarray): Distance matrix
         connectivity_matrix (np.ndarray): Connectivity matrix
@@ -686,8 +234,6 @@ def fitting_model_best(model_type='basic', recovery_type='differ',
     for t in range(N_TRIALS):
         print(f"\n==== Trial {t+1}/{N_TRIALS} ====")
         res_t, cis_t = fitting_model(
-            model_type=model_type,
-            recovery_type=recovery_type,
             ci_target=ci_target,
             distance_matrix=distance_matrix,
             connectivity_matrix=connectivity_matrix
@@ -1428,11 +974,12 @@ if __name__ == '__main__':
     #                                                 'label_driven_mi', channel_manual_remove)
     
     # %% Fitting
-    fm_model, rcm_model = 'basic', 'linear' # 'basic', 'advanced'; 'differ', 'linear', 'linear_ratio'
-    # results, cis_fitted = fitting_model(fm_model, rcm_model, ci_reference, distance_matrix, cm_global_averaged)
-    
-    results_best, cis_best, _, cis_all = fitting_model_best(fm_model, rcm_model, 
-                                                            ci_reference, distance_matrix, cm_global_averaged, N_TRIALS=5)
+    results_best, cis_best, _, cis_all = fitting_model_batch(
+        ci_target=ci_reference,
+        distance_matrix=distance_matrix,
+        connectivity_matrix=cm_global_averaged,
+        N_TRIALS=5,
+    )
     
     # %% Insert reference (LDMI) and initial ci (CM)
     ci_initial_model = np.mean(cm_global_averaged, axis=0)
@@ -1449,8 +996,8 @@ if __name__ == '__main__':
     # %% Save
     # path_currebt = os.getcwd()
     # results_path = os.path.join(os.getcwd(), 'parameters_optimized')
-    # save_fitted_results(results_best, results_path, f'fitted_results(dmrc,{fm_model}_fm_{rcm_model}_rcm,{feature}).xlsx')
-    # save_channel_importances(cis_sorted, results_path, f'channel_importances(dmrc,{fm_model}_fm_{rcm_model}_rcm,{feature}).xlsx')
+    # save_fitted_results(results_best, results_path, f'fitted_results(dmrc,{feature}).xlsx')
+    # save_channel_importances(cis_sorted, results_path, f'channel_importances(dmrc,{feature}).xlsx')
     
     # %% Validation of Fitted Comparison
     # joint scatter

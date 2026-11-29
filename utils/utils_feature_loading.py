@@ -149,7 +149,7 @@ def read_distribution(dataset, mapping_method='auto', header=True):
         raise ValueError(f"Invalid mapping method: {mapping_method}. Choose from {', '.join(valid_mapping_methods)}.")
 
     # Define the base path
-    base_path = os.path.abspath(os.path.join(os.getcwd(), "../../Research_Data", dataset, "electrode distribution"))
+    base_path = os.path.abspath(os.path.join(os.getcwd(), "../../Research_Data", dataset, "electrode_distributions"))
 
     # Determine the correct file based on dataset and mapping method
     file_map = {

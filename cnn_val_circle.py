@@ -4,82 +4,24 @@ Created on Sun Dec 22 01:23:16 2024
 
 @author: 18307
 """
+from pathlib import Path
+
 import os
 import numpy as np
 import pandas as pd
 
 # %% end program
-import time
-import threading
-def shutdown_with_countdown(countdown_seconds=30):
-    """
-    Initiates a shutdown countdown, allowing the user to cancel shutdown within the given time.
+from utils.utils_validation import PathDefinition
+from utils.utils_fitted_params import read_fitted_params
+from utils.utils_interaction import end_program_actions, shutdown_with_countdown
 
-    Args:
-        countdown_seconds (int): The number of seconds to wait before shutting down.
-    """
-    def cancel_shutdown():
-        nonlocal shutdown_flag
-        user_input = input("\nPress 'c' and Enter to cancel shutdown: ").strip().lower()
-        if user_input == 'c':
-            shutdown_flag = False
-            print("Shutdown cancelled.")
 
-    # Flag to determine whether to proceed with shutdown
-    shutdown_flag = True
-
-    # Start a thread to listen for user input
-    input_thread = threading.Thread(target=cancel_shutdown, daemon=True)
-    input_thread.start()
-
-    # Countdown timer
-    print(f"Shutdown scheduled in {countdown_seconds} seconds. Press 'c' to cancel.")
-    for i in range(countdown_seconds, 0, -1):
-        print(f"Time remaining: {i} seconds", end="\r")
-        time.sleep(1)
-
-    # Check the flag after countdown
-    if shutdown_flag:
-        print("\nShutdown proceeding...")
-        os.system("shutdown /s /t 1")  # Execute shutdown command
-    else:
-        print("\nShutdown aborted.")
-
-def end_program_actions(play_sound=True, shutdown=False, countdown_seconds=120):
-    """
-    Performs actions at the end of the program, such as playing a sound or shutting down the system.
-
-    Args:
-        play_sound (bool): If True, plays a notification sound.
-        shutdown (bool): If True, initiates shutdown with a countdown.
-        countdown_seconds (int): Countdown time for shutdown confirmation.
-    """
-    if play_sound:
-        try:
-            import winsound
-            print("Playing notification sound...")
-            winsound.Beep(1000, 500)  # Frequency: 1000Hz, Duration: 500ms
-        except ImportError:
-            print("winsound module not available. Skipping sound playback.")
-
-    if shutdown:
-        shutdown_with_countdown(countdown_seconds)
-
-# %% read parameters/save
 def read_params(model='exponential', model_fm='basic', model_rcm='differ', folder='fitting_results(15_15_joint_band_from_mat)'):
     identifier = f'{model_fm.lower()}_fm_{model_rcm.lower()}_rcm'
     
-    path_current = os.getcwd()
-    path_fitting_results = os.path.join(path_current, 'fitting_results', folder)
-    file_path = os.path.join(path_fitting_results, f'fitting_results({identifier}).xlsx')
-    
-    df = pd.read_excel(file_path).set_index('method')
-    df_dict = df.to_dict(orient='index')
-    
-    model = model.upper()
-    params = df_dict[model]
-    
-    return params
+    folder = Path(PathDefinition.ROOT["code"]) / "modeling_vce_residual" / "fitting_results" / folder
+    return read_fitted_params(folder / f"fitting_results({identifier}).xlsx", model)
+
 
 from openpyxl import load_workbook
 def save_results_to_xlsx_append(results, output_dir, filename, sheet_name='K-Fold Results'):
@@ -136,13 +78,13 @@ def save_results_to_xlsx_append(results, output_dir, filename, sheet_name='K-Fol
 
 # %% control; original cm
 import torch
-import feature_engineering
+from utils_dmrc import feature_workflow as feature_engineering
 import cnn_validation
 from models import models
 
 def cnn_evaluation_circle_original_cm(feature_cm, subject_range=range(1, 6), experiment_range=range(1, 4), save=False):
     # labels
-    labels = utils_feature_loading.read_labels(dataset='seed')
+    labels = read_seed_labels()
     y = torch.tensor(np.array(labels)).view(-1)
     
     # data and evaluation circle
@@ -152,14 +94,13 @@ def cnn_evaluation_circle_original_cm(feature_cm, subject_range=range(1, 6), exp
             subject_id = f"sub{sub}ex{ex}"
             print(f"Evaluating {subject_id}...")
             
-            # CM/MAT
-            features = utils_feature_loading.read_fcs_mat('seed', subject_id, feature_cm)
+            features = utils_feature_loading.read_features('seed', subject_id, feature_cm)
             alpha = features['alpha']
             beta = features['beta']
             gamma = features['gamma']
             
             # CM/H5
-            # features = utils_feature_loading.read_fcs('seed', subject_id, feature_cm)
+            # features = utils_feature_loading.read_features('seed', subject_id, feature_cm)
             # alpha = features['alpha']
             # beta = features['beta']
             # gamma = features['gamma']
@@ -177,20 +118,21 @@ def cnn_evaluation_circle_original_cm(feature_cm, subject_range=range(1, 6), exp
             all_results_original.append(result_CM)
     
     # save
-    output_dir = os.path.join(os.getcwd(), 'results_cnn_evaluation')
+    output_dir = Path(PathDefinition.ROOT["code"]) / "modeling_vce_residual" / "results_cnn_evaluation"
     filename_CM = f"cnn_validation_CM_{feature_cm}.xlsx"
     if save: save_results_to_xlsx_append(all_results_original, output_dir, filename_CM)
     
     return all_results_original
 
 # %% experiment; rebuilded cm
+from utils_dmrc.feature_workflow import read_seed_labels
 from utils import utils_feature_loading
 from connectivity_matrix_rebuilding import cm_rebuilding as cm_rebuild
 
 def cnn_evaluation_circle_rebuilded_cm(feature_cm, model, model_fm, model_rcm, 
                                        subject_range=range(11, 16), experiment_range=range(1, 4), save=False):
     # labels
-    labels = utils_feature_loading.read_labels(dataset='seed')
+    labels = read_seed_labels()
     y = torch.tensor(np.array(labels)).view(-1)
     
     # distance matrix
@@ -209,14 +151,13 @@ def cnn_evaluation_circle_rebuilded_cm(feature_cm, model, model_fm, model_rcm,
             subject_id = f"sub{sub}ex{ex}"
             print(f"Evaluating {subject_id}...")
             
-            # CM/MAT
-            features = utils_feature_loading.read_fcs_mat('seed', subject_id, feature_cm)
+            features = utils_feature_loading.read_features('seed', subject_id, feature_cm)
             alpha = features['alpha']
             beta = features['beta']
             gamma = features['gamma']
 
             # CM/H5
-            # features = utils_feature_loading.read_fcs('seed', subject_id, feature_cm)
+            # features = utils_feature_loading.read_features('seed', subject_id, feature_cm)
             # alpha = features['alpha']
             # beta = features['beta']
             # gamma = features['gamma']
@@ -247,7 +188,7 @@ def cnn_evaluation_circle_rebuilded_cm(feature_cm, model, model_fm, model_rcm,
     print('K-Fold Validation compelete\n')
     
     # save
-    output_dir = os.path.join(os.getcwd(), 'results_cnn_evaluation')
+    output_dir = Path(PathDefinition.ROOT["code"]) / "modeling_vce_residual" / "results_cnn_evaluation"
     
     identifier = f'{model_fm.lower()}_fm_{model_rcm.lower()}_rcm'
     filename_RCM = f"cnn_validation_RCM({identifier})_{model}_{feature_cm}.xlsx"

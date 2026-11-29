@@ -5,15 +5,20 @@ Created on Wed Mar 26 17:30:25 2025
 @author: usouu
 """
 
+import os
+
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 
+from collections import OrderedDict
+from functools import partial
+from pathlib import Path
 from scipy.optimize import differential_evolution
 
-import feature_engineering
+from utils_dmrc import feature_workflow as feature_engineering
 import vce_modeling
-import ci_management
+from utils_dmrc import ci_management
 
 # %% Normalize and prune CI
 def prune_ci(ci, normalize_method='minmax', transform_method='boxcox'):
@@ -22,8 +27,12 @@ def prune_ci(ci, normalize_method='minmax', transform_method='boxcox'):
     return ci
 
 # %% Compute CM, get CI as Proxy of GCM and RCM
-from utils import utils_feature_loading, utils_visualization
-def preprocessing_cm_global_averaged(cm_global_averaged, coordinates):
+from utils import utils_visualization
+from utils.utils_feature_loading import read_features
+from utils.utils_validation import PathDefinition, Validation
+from utils_advanced.distance_matric_translation import compute_distance_matrix
+from utils_advanced.electrode_distribution_translation import read_electrode_distribution
+def preprocessing_cm_global_averaged(cm_global_averaged, coordinates, *, rebuild_sigma=5.0):
     # Global averaged connectivity matrix; For subsquent fitting computation
     cm_global_averaged = np.abs(cm_global_averaged)
     cm_global_averaged = feature_engineering.normalize_matrix(cm_global_averaged)
@@ -32,7 +41,7 @@ def preprocessing_cm_global_averaged(cm_global_averaged, coordinates):
     param = {
     'method': 'zscore', 'threshold': 2.5,
     'kernel': 'gaussian',  # idw or 'gaussian'
-    'sigma': 5.0,  # only used for gaussian
+    'sigma': rebuild_sigma,  # only used for gaussian
     'manual_bad_idx': []}
     
     cm_global_averaged = feature_engineering.rebuild_features(cm_global_averaged, coordinates, param, True)
@@ -45,59 +54,51 @@ def preprocessing_cm_global_averaged(cm_global_averaged, coordinates):
     
     return cm_global_averaged
 
-def prepare_target_and_inputs(feature='pcc', ranking_method='label_driven_mi_1_5', idxs_manual_remove=None):
-    """
-    Prepares smoothed channel importances, distance matrix, and global averaged connectivity matrix,
-    with optional removal of specified bad channels.
+def prepare_target_and_inputs(feature="pcc", ranking_method=None, idxs_manual_remove=None, *,
+                              dataset="seed", average_identifier=None, ci_excel=None,
+                              rebuild_sigma=5.0):
+    """Build montage-aligned CI, distances, and mean connectivity for a dataset.
 
-    Parameters
-    ----------
-    feature : str
-        Connectivity feature type (e.g., 'PCC').
-    ranking_method : str
-        Method for computing channel importance weights.
-    idxs_manual_remove : list of int or None
-        Indices of channels to manually remove from all matrices/vectors.
-
-    Returns
-    -------
-    ci_target_smooth : np.ndarray of shape (n,)
-    distance_matrix : np.ndarray of shape (n, n)
-    ci_global_averaged : np.ndarray of shape (n, n)
+    ranking_method selects the CI worksheet. average_identifier selects the
+    precomputed connectivity recording. ci_excel can override the dataset workbook.
     """
-    # === 0. Electrodes; Remove specified channels
-    electrodes = np.array(utils_feature_loading.read_distribution('seed')['channel'])
-    electrodes = feature_engineering.remove_idx_manual(electrodes, idxs_manual_remove)
-    
-    # === 1. Target channel importances
-    channel_importances = ci_management.read_channel_importances(sheet=ranking_method)['ams']
-    
-    ci_target = prune_ci(channel_importances.to_numpy())
-    # ==== 1.1 Remove specified channels
-    ci_target = feature_engineering.remove_idx_manual(ci_target, idxs_manual_remove)
-    # === 1.2 Coordinates and smoothing
-    coordinates = utils_feature_loading.read_distribution('seed')
-    coordinates = coordinates.drop(idxs_manual_remove)
+    dataset = Validation.validate_dataset(dataset)
+    if ranking_method is None:
+        ranking_method = "mi_sub1ex1_sub5ex3" if dataset == "seed" else "mi_sub1ex1_sub3ex1"
+    if average_identifier is None:
+        average_identifier = "avg_sub1ex1_sub15ex3" if dataset == "seed" else "average"
+    removed = [] if idxs_manual_remove is None else idxs_manual_remove
+
+    coordinates = read_electrode_distribution(dataset)
+    channel_names = coordinates["channel"]
+    channel_keys = channel_names.str.strip().str.casefold()
+    importances = ci_management.read_channel_importances(
+        excel=ci_excel, sheet=ranking_method, dataset=dataset
+    )
+    label_keys = importances["labels"].str.strip().str.casefold()
+    scores = importances.set_index(label_keys, verify_integrity=True)["ams"]
+    missing = channel_names[~channel_keys.isin(scores.index)]
+    if not missing.empty:
+        raise ValueError(f"{dataset} CI is missing electrodes: {', '.join(missing)}")
+    ci_target = prune_ci(scores.reindex(channel_keys).to_numpy())
+
+    averaged = read_features(dataset, average_identifier, feature)
+    bands = ("alpha", "beta", "gamma")
+    expected_shape = (len(coordinates), len(coordinates))
+    if any(band not in averaged or averaged[band].shape != expected_shape for band in bands):
+        raise ValueError(f"{dataset} average {average_identifier} requires {expected_shape} alpha, beta, and gamma matrices.")
+    connectivity = np.mean([averaged[band] for band in bands], axis=0)
+
+    coordinates = coordinates.drop(index=removed)
+    ci_target = feature_engineering.remove_idx_manual(ci_target, removed)
     ci_target_smooth = feature_engineering.spatial_gaussian_smoothing_on_vector(ci_target, coordinates, 2.0)
-
-    # === 2. Distance matrix
-    _, distance_matrix = feature_engineering.compute_distance_matrix(dataset="seed", projection_params={"type": "3d_euclidean"})
-    # === 2.1 Remove specified channels
-    distance_matrix = feature_engineering.remove_idx_manual(distance_matrix, idxs_manual_remove)
-    # === 2.2 Normalization
+    distance_matrix = compute_distance_matrix(coordinates, normalize=False, return_df=False)
     distance_matrix = feature_engineering.normalize_matrix(distance_matrix)
+    connectivity = feature_engineering.remove_idx_manual(connectivity, removed)
+    connectivity = preprocessing_cm_global_averaged(connectivity, coordinates, rebuild_sigma=rebuild_sigma)
 
-    # === 3. Connectivity matrix
-    cm_global_averaged = utils_feature_loading.read_fcs_global_average('seed', feature, 'joint')
-    connectivity_matrix_global_joint_averaged = np.mean([cm_global_averaged['alpha'], cm_global_averaged['beta'], 
-                                                         cm_global_averaged['gamma']], axis=0)
-    
-    # === 3.1 Remove specified channels
-    cm_global_averaged = feature_engineering.remove_idx_manual(connectivity_matrix_global_joint_averaged, idxs_manual_remove)
-    # === 3.2 Smoothing
-    cm_global_averaged = preprocessing_cm_global_averaged(cm_global_averaged, coordinates)
+    return coordinates["channel"].to_numpy(), ci_target_smooth, distance_matrix, connectivity
 
-    return electrodes, ci_target_smooth, distance_matrix, cm_global_averaged
 
 # Here utilized VCE Model/FM=M(DM) Model
 def compute_ci_fitting(method, params_dict, distance_matrix, connectivity_matrix):
@@ -119,7 +120,95 @@ def compute_ci_fitting(method, params_dict, distance_matrix, connectivity_matrix
 
     return ci_fitting
 
-# %% Optimization
+# %% Shared optimization
+def mean_squared_loss(predict, bind_params, target):
+    target = np.asarray(target)
+
+    def loss(values):
+        predicted = np.asarray(predict(bind_params(values)))
+        if predicted.shape != target.shape:
+            raise ValueError(f"Expected CI shape {target.shape}, got {predicted.shape}.")
+        return np.mean((predicted - target) ** 2)
+
+    return loss
+
+
+def _optimize_and_store(loss, bounds, param_keys, predict):
+    result = differential_evolution(loss, bounds=bounds, strategy="best1bin", maxiter=1000)
+    if not np.isfinite(result.fun):
+        raise ValueError("Optimization returned a non-finite loss.")
+    params = _parameter_dict(param_keys, result.x)
+    return {"params": params, "loss": result.fun}, predict(params)
+
+
+def fit_models(configurations, predict_ci, ci_target, distance_matrix, connectivity_matrix):
+    """Fit one trial for each configured method."""
+    results, fitted_ci = {}, {}
+
+    for method, param_keys, bounds in configurations:
+        print(f"Fitting Method: {method}")
+        predict = partial(predict_ci, method, distance_matrix=distance_matrix,
+                          connectivity_matrix=connectivity_matrix)
+        bind_params = partial(_parameter_dict, param_keys)
+        loss = mean_squared_loss(predict, bind_params, ci_target)
+        try:
+            results[method], fitted_ci[method] = _optimize_and_store(loss, bounds, param_keys, predict)
+        except Exception as error:
+            print(f"[{method.upper()}] Optimization failed: {error}")
+            results[method], fitted_ci[method] = None, None
+
+    print("\n=== Fitted Results of All Models (Minimum MSE) ===")
+    for method, result in results.items():
+        if result is None:
+            print(f"[{method.upper()}] Optimization Failed.")
+        else:
+            print(f"[{method.upper()}] Best Parameters: {result['params']}, Minimum MSE: {result['loss']:.6f}")
+
+    return results, fitted_ci
+
+
+def _parameter_dict(keys, values):
+    return dict(zip(keys, values))
+
+
+def fit_trials(run_trial, trial_count):
+    """Keep the minimum-loss result and collect successful CI vectors per method."""
+    trials = []
+    for trial in range(1, trial_count + 1):
+        print(f"\n==== Trial {trial}/{trial_count} ====")
+        trials.append(run_trial())
+
+    method_names = dict.fromkeys(method for results, _ in trials for method in results)
+    results_best, ci_best = OrderedDict(), OrderedDict()
+    results_all, ci_all = {}, {}
+    for method in method_names:
+        method_results = [results.get(method) for results, _ in trials]
+        vectors = [fitted.get(method) for _, fitted in trials]
+        losses = [result["loss"] if result is not None else np.inf for result in method_results]
+        results_all[method] = [results[method] for results, _ in trials if method in results]
+        valid_vectors = [vector for vector in vectors if vector is not None]
+        ci_all[method] = np.vstack(valid_vectors) if valid_vectors else None
+
+        finite_losses = np.where(np.isfinite(losses), losses, np.inf)
+        if np.isinf(finite_losses).all():
+            results_best[method] = {
+                "params": None,
+                "loss": None,
+                "params_trials": [result["params"] if result is not None else None for result in method_results],
+                "loss_trials": losses,
+                "ci_trials": vectors,
+                "best_index": None,
+            }
+            ci_best[method] = None
+        else:
+            best_index = int(np.argmin(finite_losses))
+            results_best[method] = method_results[best_index]
+            ci_best[method] = vectors[best_index]
+
+    return results_best, ci_best, results_all, ci_all
+
+
+# %% DMRC optimization
 class FittingConfig:
     """
     Configuration for fitting models.
@@ -156,167 +245,347 @@ class FittingConfig:
     }
     
 def optimize_and_store(method, loss_fn, bounds, param_keys, distance_matrix, connectivity_matrix):
-    res = differential_evolution(loss_fn, bounds=bounds, strategy='best1bin', maxiter=1000)
-    
-    params = dict(zip(param_keys, res.x))
-    result = {'params': params, 'loss': res.fun}
-    ci_fitting = compute_ci_fitting(method, params, distance_matrix, connectivity_matrix)
-    
-    return result, ci_fitting
+    predict = partial(compute_ci_fitting, method, distance_matrix=distance_matrix,
+                      connectivity_matrix=connectivity_matrix)
+    return _optimize_and_store(loss_fn, bounds, param_keys, predict)
+
 
 def loss_func(method_name, param_func, ci_target, distance_matrix, connectivity_matrix):
-    def loss_func_(params):
-        loss_ = np.mean((compute_ci_fitting(method_name, param_func(params), distance_matrix, connectivity_matrix) - ci_target) ** 2)
-        return loss_
-    return loss_func_
+    predict = partial(compute_ci_fitting, method_name, distance_matrix=distance_matrix,
+                      connectivity_matrix=connectivity_matrix)
+    return mean_squared_loss(predict, param_func, ci_target)
+
 
 def fitting_model(ci_target=None, distance_matrix=None, connectivity_matrix=None):
-    results, cis_fitting = {}, {}
+    config = FittingConfig.get_config()
+    methods = ((method, spec["param_keys"], spec["param_bounds"]) for method, spec in config.items())
+    return fit_models(methods, compute_ci_fitting, ci_target, distance_matrix, connectivity_matrix)
 
-    # Load fitting configuration
-    fitting_config = FittingConfig.get_config()
 
-    for method, config in fitting_config.items():
-        print(f"Fitting Method: {method}")
-
-        param_keys = config['param_keys']
-        param_bounds = config['param_bounds']
-        param_func = FittingConfig.make_param_func(param_keys)
-
-        # Build loss function
-        loss_func_ = loss_func(method, param_func, ci_target, distance_matrix, connectivity_matrix)
-
-        # Optimize
-        try:
-            results[method], cis_fitting[method] = optimize_and_store(
-                method,
-                loss_func_,
-                param_bounds,
-                param_keys,
-                distance_matrix,
-                connectivity_matrix
-            )
-        except Exception as e:
-            print(f"[{method.upper()}] Optimization failed: {e}")
-            results[method], cis_fitting[method] = None, None
-
-    print("\n=== Fitted Results of All Models (Minimum MSE) ===")
-    for method, result in results.items():
-        if result is not None:
-            print(f"[{method.upper()}] Best Parameters: {result['params']}, Minimum MSE: {result['loss']:.6f}")
-        else:
-            print(f"[{method.upper()}] Optimization Failed.")
-
-    return results, cis_fitting
-
-from collections import OrderedDict
-import os
 def fitting_model_batch(ci_target=None, distance_matrix=None, connectivity_matrix=None, N_TRIALS=5):
+    run_trial = partial(fitting_model, ci_target=ci_target, distance_matrix=distance_matrix,
+                        connectivity_matrix=connectivity_matrix)
+    return fit_trials(run_trial, N_TRIALS)
+
+
+# %% Baseline filters and optimization
+def cm_rebuilding_competing(cms, distance_matrix, params, method='generalized_surface_laplacian', 
+                            model_fm='basic', fm_normalization=True):
     """
-    上位函数：循环运行 fitting_model，并输出试次内最佳优化结果（最低loss）。
-    同时保留所有试次的完整结果。
+    重建功能连接矩阵（Reconstructed Connectivity Matrices, RCM）。
+
+    参数：
+        cms (np.ndarray): 原始功能连接矩阵，形状为 (N, H, W)
+        distance_matrix (np.ndarray): 电极距离矩阵，形状为 (H, W)
+        params (dict): 参数字典，包括 scale_a, scale_b 等
+
+    返回：
+        cms_rebuilt (np.ndarray): 重建后的功能连接矩阵，形状为 (N, H, W)
+    """
+    # 计算距离衰减因子矩阵
+    cms_rebuilt = []
+    
+    if len(cms.shape) == 2:
+        cms_rebuilt = compute_volume_conduction_factors_advanced_model(distance_matrix, cms, method, params)
+        return cms_rebuilt
+    
+    elif len(cms.shape) == 3:
+        for i, _cm in enumerate(cms):
+            # Apply filtering or model-based reconstruction
+            cm_rebuilt = compute_volume_conduction_factors_advanced_model(distance_matrix, _cm, method, params)
+            cms_rebuilt.append(cm_rebuilt)
+        
+        # Stack results along the first dimension
+        cms_rebuilt = np.stack(cms_rebuilt, axis=0)
+        
+    if fm_normalization:
+        cms_rebuilt = feature_engineering.normalize_matrix(cms_rebuilt)
+
+    return cms_rebuilt
+
+def compute_volume_conduction_factors_advanced_model(_distance_matrix, _connectivity_matrix,
+                                                     method='generalized_surface_laplacian', params=None):
+    """
+    基于距离矩阵计算体积电导效应的因子矩阵，支持多种模型和通用偏移参数:
+    exponential, gaussian, inverse, cutoff, powerlaw, rational_quadratic, generalized_gaussian, sigmoid
+
+    通用新增参数:
+        deviation: 距离偏移 (输入平移), 默认0.0
+        offset: 输出偏移 (常数项), 默认0.0
 
     Args:
-        ci_target (np.ndarray): Target feature vector
-        distance_matrix (np.ndarray): Distance matrix
-        connectivity_matrix (np.ndarray): Connectivity matrix
+        _distance_matrix (numpy.ndarray): 电极间的距离矩阵，形状为 (n, n)
+        method (str): 建模方法
+        params (dict): 模型参数字典
 
     Returns:
-        results_best (dict): 每个方法的最佳参数与loss（最低loss试次）
-        cis_best (dict): 每个方法的最佳CI（与results_best对应）
-        results_all (list): 所有试次的results列表
-        cis_all (list): 所有试次的cis_fitting列表
+        numpy.ndarray: 因子矩阵，与 distance_matrix 同形状
     """
-    # ====== 多次运行 fitting_model ======
-    trial_results_list = []
-    trial_cis_list = []
+    _distance_matrix = np.asarray(_distance_matrix)
 
-    for t in range(N_TRIALS):
-        print(f"\n==== Trial {t+1}/{N_TRIALS} ====")
-        res_t, cis_t = fitting_model(
-            ci_target=ci_target,
-            distance_matrix=distance_matrix,
-            connectivity_matrix=connectivity_matrix
-        )
-        trial_results_list.append(res_t)
-        trial_cis_list.append(cis_t)
-
-    # ====== 汇总方法名 ======
-    method_names = OrderedDict()
-    for res_t in trial_results_list:
-        for m in (res_t.keys() if res_t is not None else []):
-            method_names[m] = True
-    method_names = list(method_names.keys())
-
-    results_best = OrderedDict()
-    cis_best = OrderedDict()
-
-    # ====== 选出各方法的最佳试次 ======
-    for m in method_names:
-        all_params, all_loss, all_ci = [], [], []
-
-        for res_t, cis_t in zip(trial_results_list, trial_cis_list):
-            if res_t is not None and m in res_t and res_t[m] is not None:
-                all_params.append(res_t[m]['params'])
-                all_loss.append(res_t[m]['loss'])
-            else:
-                all_params.append(None)
-                all_loss.append(np.inf)
-
-            if cis_t is not None and m in cis_t:
-                all_ci.append(cis_t[m])
-            else:
-                all_ci.append(None)
-
-        if not all_loss or all(np.isinf(all_loss)):
-            results_best[m] = {
-                'params': None,
-                'loss': None,
-                'params_trials': all_params,
-                'loss_trials': all_loss,
-                'ci_trials': all_ci,
-                'best_index': None,
-            }
-            cis_best[m] = None
-            continue
-
-        # 最小loss索引
-        best_idx = int(np.argmin(all_loss))
-        best_params = all_params[best_idx]
-        best_loss = all_loss[best_idx]
-        best_ci = all_ci[best_idx]
-
-        # 存储最佳试次数据
-        results_best[m] = {
-            'params': best_params,
-            'loss': best_loss,
-        }
-        cis_best[m] = best_ci
-
-    # ====== 返回结构 ======
-    cis_all = {}
-    for trial in trial_cis_list:
-        for key, ci_value in trial.items():
-            if key not in cis_all:
-                cis_all[key] = []
-            cis_all[key].append(ci_value)
+    # 默认参数集合，增加 deviation 和 offset
+    default_params = {
+        'generalized_surface_laplacian': {'sigma': 0.1, 'deviation': 0.0, 'offset': 0.0},
+        'graph_laplacian_filtering': {'sigma': 0.1, 'alpha': 1.0, 'deviation': 0.0, 'offset': 0.0},
+    }
     
-    # 循环结束后再进行堆叠
-    for key in cis_all:
-        valid_ci = [ci for ci in cis_all[key] if ci is not None]
-        if len(valid_ci) > 0:
-            cis_all[key] = np.vstack(valid_ci)
+    method = method.lower()
+    
+    # 检查方法是否受支持
+    if method not in default_params:
+        raise ValueError(f"不支持的建模方法: {method}")
+    
+    # 处理参数
+    if params is None:
+        # 若未提供参数，则使用默认参数
+        params = default_params[method].copy()
+    else:
+        # 若提供了参数，则在默认参数基础上更新
+        params = {**default_params[method], **params}
+
+    # 初始化结果矩阵
+    factor_matrix = np.zeros_like(_distance_matrix)
+
+    if method == 'generalized_surface_laplacian':
+        cm_recovered = apply_generalized_surface_laplacian_filtering(_connectivity_matrix, _distance_matrix, filtering_params=params)
+
+    elif method == 'graph_laplacian_filtering':
+        cm_recovered =  apply_graph_laplacian_filtering(_connectivity_matrix, _distance_matrix, filtering_params=params)
+
+    else:
+        raise ValueError(f"不支持的体积电导建模方法: {method}")
+
+    # 对角线置为1（自我连接）
+    np.fill_diagonal(factor_matrix, 1.0)
+    return cm_recovered
+
+def apply_generalized_surface_laplacian_filtering(matrix, distance_matrix, filtering_params, settings={}):
+    # copy inputs
+    matrix = np.array(matrix, dtype=float, copy=True)
+    distance_matrix = np.array(distance_matrix, dtype=float, copy=True)
+    distance_matrix = np.where(distance_matrix == 0, 1e-6, distance_matrix)
+    
+    # parameters
+    # print('SLF Parameters: ', filtering_params)
+    
+    sigma = float(filtering_params.get('sigma', 0.1))
+    deviation = float(filtering_params.get('deviation', 0.0))
+    offset = float(filtering_params.get('offset', 0.0))
+    
+    # constant settings
+    knn = settings.get('knn', None)
+    kernel_normalization = str(settings.get('kernel_normalization', True))
+    
+    # apply deviation
+    distance_matrix = distance_matrix + deviation
+
+    # step 1: construct adjacency matrix W (Gaussian kernel)
+    W = np.exp(-np.square(distance_matrix) / (2 * sigma ** 2))
+    np.fill_diagonal(W, 0)
+
+    if kernel_normalization:
+        W = W / (W.sum(axis=1, keepdims=True) + 1e-12)
+    
+    # 3) 可选 kNN 稀疏化（每行只保留 k 个最大权重）
+    N = matrix.shape[0]
+    if knn is not None and isinstance(knn, int) and knn > 0 and knn < N-1:
+        # 对每一行，保留最大的 knn 个非对角元素
+        # 用 partition 实现 O(N) 选择，再零掉其余
+        idx = np.argpartition(W, -knn, axis=1)[:, -(knn):]   # 每行 top-k 的列索引（无序）
+        mask = np.zeros_like(W, dtype=bool)
+        row_indices = np.arange(N)[:, None]
+        mask[row_indices, idx] = True
+        # 保证对称性：取 mask 或其转置的并集（避免破坏 W 的对称）
+        mask = np.logical_or(mask, mask.T)
+        W = np.where(mask, W, 0.0)
+
+    # 5) 两次矩阵乘法（BLAS 加速）：A = M W,  B = W M
+    A = matrix @ W
+    B = W @ matrix
+
+    # 6) 滤波：M' = M - neighbor_avg
+    neighbor_avg = A + B
+    filtered_matrix = matrix - neighbor_avg
+    
+    # apply offset
+    filtered_matrix = filtered_matrix + offset
+    
+    return filtered_matrix
+
+def apply_graph_laplacian_filtering(matrix, distance_matrix, filtering_params, settings={}):
+    # copy inputs
+    matrix = np.array(matrix, dtype=float, copy=True)
+    distance_matrix = np.array(distance_matrix, dtype=float, copy=True)
+    distance_matrix = np.where(distance_matrix == 0, 1e-6, distance_matrix)
+    
+    # parameters
+    # print('GLF Parameters: ', filtering_params)
+    
+    sigma = float(filtering_params.get('sigma', 0.1))
+    alpha = float(filtering_params.get('alpha', 1))
+    deviation = float(filtering_params.get('deviation', 0.0))
+    offset = float(filtering_params.get('offset', 0.0))
+    
+    # constant settings
+    kernel_normalization = str(settings.get('kernel_normalization', True))
+    laplacian_normalization = bool(settings.get('laplacian_normalization', True))
+    mode = str(settings.get('mode', 'highpass')) 
+    lateral_mode = str(settings.get('lateral_mode', 'unilateral'))
+    
+    # apply deviation
+    distance_matrix = distance_matrix + deviation
+    
+    # step 1: construct adjacency matrix W (Gaussian kernel)
+    W = np.exp(-np.square(distance_matrix) / (2 * sigma ** 2))
+    np.fill_diagonal(W, 0)
+    
+    if kernel_normalization:
+        W = W / (W.sum(axis=1, keepdims=True) + 1e-12)
+    
+    # step 2: compute Laplacian matrix L
+    D = np.diag(W.sum(axis=1))
+    if laplacian_normalization:
+        d_inv_sqrt = np.diag(1.0 / np.sqrt(np.diag(D)))
+        L = np.eye(W.shape[0]) - d_inv_sqrt @ W @ d_inv_sqrt
+    else:
+        L = D - W
+    
+    # Step 4: Construct filter matrix
+    I = np.eye(W.shape[0])
+    if mode == 'lowpass':
+        F = I - alpha * L
+    elif mode == 'highpass':
+        F = alpha * L
+    else:
+        raise ValueError(f"Unknown mode: {mode}")
+    
+    # Step 5: Apply filtering
+    if lateral_mode == 'bilateral':
+        filtered_matrix = F @ matrix @ F.T
+    elif lateral_mode == 'unilateral':
+        filtered_matrix = F @ matrix
+    else:
+        raise ValueError(f"Unknown lateral_mode: {lateral_mode}")
+    
+    filtered_matrix = filtered_matrix + offset
+    
+    return filtered_matrix
+
+
+def preprocess_baseline_connectivity(cm_global_averaged, coordinates):
+    return preprocessing_cm_global_averaged(cm_global_averaged, coordinates, rebuild_sigma=1.0)
+
+
+def prepare_baseline_inputs(feature="pcc", ranking_method=None, idxs_manual_remove=None, *,
+                              dataset="seed", average_identifier=None, ci_excel=None):
+    """Build montage-aligned inputs for fitting the baseline filters."""
+    return prepare_target_and_inputs(
+        feature, ranking_method, idxs_manual_remove, dataset=dataset,
+        average_identifier=average_identifier, ci_excel=ci_excel, rebuild_sigma=1.0,
+    )
+
+
+# Here utilized VCE Model/FM=M(DM) Model
+def compute_baseline_ci(method, params_dict, distance_matrix, connectivity_matrix):
+    """
+    Compute ci_fitting based.
+    """
+    # Step 1: Calculate FM
+    cm_recovered = compute_volume_conduction_factors_advanced_model(distance_matrix, connectivity_matrix, 
+                                                                    method, params=params_dict)
+    
+    # Step 2: Normalize RCM
+    cm_recovered = feature_engineering.normalize_matrix(cm_recovered)
+
+    # Step 3: Compute CI
+    ci_fitting = np.mean(cm_recovered, axis=0)
+    ci_fitting = prune_ci(ci_fitting)
+
+    return ci_fitting
+
+# %% Optimization
+def optimize_baseline_and_store(method, loss_fn, bounds, param_keys, distance_matrix, connectivity_matrix):
+    predict = partial(compute_baseline_ci, method, distance_matrix=distance_matrix,
+                      connectivity_matrix=connectivity_matrix)
+    return _optimize_and_store(loss_fn, bounds, param_keys, predict)
+
+
+def loss_fn_template(method_name, param_dict_fn, ci_target, distance_matrix, connectivity_matrix):
+    predict = partial(compute_baseline_ci, method_name, distance_matrix=distance_matrix,
+                      connectivity_matrix=connectivity_matrix)
+    return mean_squared_loss(predict, param_dict_fn, ci_target)
+
+
+class BaselineFittingConfig:
+    """
+    Configuration for fitting models.
+    Provides param_names, bounds, and automatic param_func.
+    """
+    
+    @staticmethod
+    def get_config(model_type: str):
+        """
+        Get the config dictionary based on model type and recovery type.
+    
+        Args:
+            model_type (str): 'basic' or 'advanced'
+            recovery_type (str): 'differ', 'linear', or 'linear_ratio'
+    
+        Returns:
+            dict: Corresponding config dictionary
+    
+        Raises:
+            ValueError: If input type is invalid
+        """
+        model_type = model_type.lower()
+    
+        if model_type == 'basic':
+            return BaselineFittingConfig.config_basic
+        elif model_type == 'advanced':
+            return BaselineFittingConfig.config_advanced
         else:
-            cis_all[key] = None
+            raise ValueError(f"Invalid model_type '{model_type}'")
     
-    results_all = {}
-    for trial in trial_results_list:
-        for key, result_value in trial.items():
-            if key not in results_all:
-                results_all[key] = []
-            results_all[key].append(result_value)
+    @staticmethod
+    def make_param_func(param_names):
+        """Auto-generate param_func based on param_names."""
+        return lambda p: {name: p[i] for i, name in enumerate(param_names)}
 
-    return results_best, cis_best, results_all, cis_all
+    config_basic = {
+        'generalized_surface_laplacian': {
+            'param_names': ['sigma'],
+            'bounds': [(0.1, 5.0)],
+        },
+        
+        'graph_laplacian_filtering': {
+            'param_names': ['sigma', 'alpha'],
+            'bounds': [(0.1, 5.0), (-5.0, 5.0)], 
+        },
+    }
+
+    config_advanced = {
+        'generalized_surface_laplacian': {
+            'param_names': ['sigma', 'deviation', 'offset'],
+            'bounds': [(0.1, 5.0), (-1.0, 1.0), (-1.0, 1.0)],
+        },
+        
+        'graph_laplacian_filtering': {
+            'param_names': ['sigma', 'alpha', 'deviation', 'offset'],
+            'bounds': [(0.1, 5.0), (-5.0, 5.0), (-1.0, 1.0), (-1.0, 1.0)], 
+        },
+    }
+
+def fit_baseline_model(model_type='basic', ci_target=None, distance_matrix=None, connectivity_matrix=None):
+    config = BaselineFittingConfig.get_config(model_type)
+    methods = ((method, spec["param_names"], spec["bounds"]) for method, spec in config.items())
+    return fit_models(methods, compute_baseline_ci, ci_target, distance_matrix, connectivity_matrix)
+
+
+def fitting_model_best(model_type='basic', ci_target=None, distance_matrix=None, connectivity_matrix=None, N_TRIALS=5):
+    run_trial = partial(fit_baseline_model, model_type=model_type, ci_target=ci_target,
+                        distance_matrix=distance_matrix, connectivity_matrix=connectivity_matrix)
+    return fit_trials(run_trial, N_TRIALS)
+
 
 # %% Sort
 def sort_ams(ams, labels, original_labels=None):
@@ -339,17 +608,16 @@ def sort_ams(ams, labels, original_labels=None):
 def process_optimized_channel_importances(
     cis_fitted_with_initial_reference: dict,
     channel_manual_remove: list,
+    *, dataset="seed",
 ) -> tuple[dict, dict]:
-    # 原始通道顺序
-    electrodes_original = np.array(utils_feature_loading.read_distribution('seed')['channel'])
+    electrodes_original = read_electrode_distribution(dataset)["channel"].to_numpy()
+    removed = sorted(set(channel_manual_remove))
 
     cis_fitted, cis_sorted = {}, {}
 
     # 逐方法处理
     for method, ci_fitted in cis_fitted_with_initial_reference.items():
-        ci_fitted_temp = feature_engineering.insert_idx_manual(
-            ci_fitted, channel_manual_remove, value=0
-        )
+        ci_fitted_temp = feature_engineering.insert_idx_manual(ci_fitted, removed, value=0)
         cis_fitted[method] = ci_fitted_temp
 
         ci_sorted_temp = sort_ams(ci_fitted_temp, electrodes_original, electrodes_original)
@@ -756,7 +1024,7 @@ import mne
 def plot_ci_topomap(
     amps_df, label_col='labels', amp_col='ams',
     montage=None, distribution_df=None, normalize=True,
-    title='Topomap'):
+    title='Topomap', *, dataset=None):
     """
     绘制 EEG 通道权重脑图。如果提供 distribution_df，则自动创建 montage。
 
@@ -769,6 +1037,8 @@ def plot_ci_topomap(
         title (str): 图标题。
         normalize (bool): 是否将 distribution_df 中的坐标归一化。
     """
+    if dataset is not None and montage is None and distribution_df is None:
+        distribution_df = read_electrode_distribution(dataset)
     # Step 1: 从 distribution_df 创建 montage（若提供）
     if distribution_df is not None:
         required_cols = {'channel', 'x', 'y', 'z'}
@@ -788,8 +1058,8 @@ def plot_ci_topomap(
         raise ValueError("必须提供 montage 或 distribution_df 参数之一。")
 
     # Step 2: 提取数据
-    all_labels = amps_df[label_col].iloc[:, 0].values.tolist()
-    all_amplitudes = amps_df[amp_col].iloc[:, 0].values
+    all_labels = amps_df[[label_col]].iloc[:, 0].values.tolist()
+    all_amplitudes = amps_df[[amp_col]].iloc[:, 0].values
     amplitudes = np.array(all_amplitudes)
 
     # Step 3: 过滤无效通道
@@ -829,7 +1099,7 @@ def plot_joint_topomaps(
     amps_dict,  # dict[str, pd.DataFrame]
     label_col='labels', amp_col='ams',
     montage=None, distribution_df=None,
-    normalize=True, title='Joint Topomap'
+    normalize=True, title='Joint Topomap', *, dataset=None
 ):
     """
     按每行两张图的方式绘制多个方法的 EEG 通道权重联合图。
@@ -843,6 +1113,8 @@ def plot_joint_topomaps(
         normalize (bool): 是否对通道坐标归一化。
         title (str): 整体图标题。
     """
+    if dataset is not None and montage is None and distribution_df is None:
+        distribution_df = read_electrode_distribution(dataset)
     if montage is None:
         if distribution_df is None:
             raise ValueError("必须提供 montage 或 distribution_df 之一。")
@@ -868,8 +1140,8 @@ def plot_joint_topomaps(
 
     for ax, (method, df) in zip(axes, amps_dict.items()):
         # 提取数据
-        labels = df[label_col].iloc[:, 0].values.tolist()
-        amps = df[amp_col].iloc[:, 0].values
+        labels = df[[label_col]].iloc[:, 0].values.tolist()
+        amps = df[[amp_col]].iloc[:, 0].values
 
         # 过滤无效通道
         available_labels = set(montage.ch_names)
@@ -962,57 +1234,66 @@ def save_channel_importances(cis_fitted, save_dir='results', file_name='channel_
 
     print(f"Channel importances successfully saved to {save_path}")
 
-# %% Usage
-if __name__ == '__main__':
-    # Fittin target and DM
-    channel_manual_remove = [] # [57, 61] # or # channel_manual_remove = [57, 61, 58, 59, 60]
-    feature = 'plv'
-    electrodes, ci_reference, distance_matrix, cm_global_averaged = prepare_target_and_inputs(feature,
-                                                    'label_driven_mi_1_5', channel_manual_remove)
-    
-    # or # electrodes, ci_reference, distance_matrix, cm_global_averaged = prepare_target_and_inputs('pcc', 
-    #                                                 'label_driven_mi', channel_manual_remove)
-    
-    # %% Fitting
-    results_best, cis_best, _, cis_all = fitting_model_batch(
-        ci_target=ci_reference,
-        distance_matrix=distance_matrix,
-        connectivity_matrix=cm_global_averaged,
-        N_TRIALS=5,
+
+# %% Run optimization and report results
+def run_optimization(model_family="baseline", *, dataset=None, feature=None, model_type="basic",
+                     n_trials=None, channel_manual_remove=None):
+    """Fit one model family and export separate parameter and CI workbooks."""
+    removed = [] if channel_manual_remove is None else channel_manual_remove
+    if model_family == "baseline":
+        dataset = Validation.validate_dataset(dataset or "seed")
+        feature = Validation.validate_feature(feature or "plv")
+        trials = 10 if n_trials is None else n_trials
+        electrodes, reference, distances, connectivity = prepare_baseline_inputs(
+            feature, idxs_manual_remove=removed, dataset=dataset
+        )
+        result = fitting_model_best(model_type, reference, distances, connectivity, N_TRIALS=trials)
+        result_key = f"comps,{model_type},{feature}"
+        if dataset != "seed":
+            result_key = f"{dataset},{result_key}"
+    elif model_family == "dmrc":
+        dataset = Validation.validate_dataset(dataset or "yi2014")
+        feature = Validation.validate_feature(feature or "pcc")
+        trials = 5 if n_trials is None else n_trials
+        electrodes, reference, distances, connectivity = prepare_target_and_inputs(
+            feature, idxs_manual_remove=removed, dataset=dataset
+        )
+        result = fitting_model_batch(reference, distances, connectivity, N_TRIALS=trials)
+        result_key = f"{dataset},dmrc,{feature}"
+    else:
+        raise ValueError(f"Unsupported model family: {model_family!r}.")
+
+    best, best_ci, _, all_ci = result
+    initial = feature_engineering.normalize_matrix(connectivity.mean(axis=0))
+    successful_ci = {method: scores for method, scores in best_ci.items() if scores is not None}
+    plotted_ci = {"Initial_Model": initial, **successful_ci}
+    with_reference = {"Reference": reference, **plotted_ci}
+    all_with_reference = {
+        "Reference": reference, "Initial_Model": initial,
+        **{method: scores for method, scores in all_ci.items() if scores is not None},
+    }
+
+    _, sorted_ci = process_optimized_channel_importances(with_reference, removed, dataset=dataset)
+    results_path = Path(PathDefinition.ROOT["code"]) / "modeling_vce_residual" / "parameters_optimized"
+    save_fitted_results(best, results_path, f"fitted_results({result_key}).xlsx")
+    save_channel_importances(sorted_ci, results_path, f"channel_importances({result_key}).xlsx")
+
+    draw_scatter_multi_method(electrodes, reference, plotted_ci, freeze_style_indices=[0])
+    draw_tsne(with_reference)
+    draw_tsne(all_with_reference)
+    _, topomaps = process_optimized_channel_importances(
+        {"Reference": reference, **successful_ci}, removed, dataset=dataset
     )
-    
-    # %% Insert reference (LDMI) and initial ci (CM)
-    ci_initial_model = np.mean(cm_global_averaged, axis=0)
-    ci_initial_model = feature_engineering.normalize_matrix(ci_initial_model)
-    
-    cis_fitted_with_initial = {'Initial_Model': ci_initial_model, **cis_best}
-    cis_fitted_with_reference = {'Reference': ci_reference, **cis_best}
-    cis_fitted_with_initial_reference = {'Reference': ci_reference, **cis_fitted_with_initial}
-    cis_all_with_initial_reference = {'Reference': ci_reference, 'Initial_Model': ci_initial_model, **cis_all}
-    
-    # %% Sort ranks of channel importances based on fitted models
-    _, cis_sorted = process_optimized_channel_importances(cis_fitted_with_initial_reference, channel_manual_remove)
-    
-    # %% Save
-    # path_currebt = os.getcwd()
-    # results_path = os.path.join(os.getcwd(), 'parameters_optimized')
-    # save_fitted_results(results_best, results_path, f'fitted_results(dmrc,{feature}).xlsx')
-    # save_channel_importances(cis_sorted, results_path, f'channel_importances(dmrc,{feature}).xlsx')
-    
-    # %% Validation of Fitted Comparison
-    # joint scatter
-    draw_scatter_multi_method(electrodes, ci_reference, cis_fitted_with_initial, freeze_style_indices=[0])
-    
-    draw_tsne(cis_fitted_with_initial_reference)
-    draw_tsne(cis_all_with_initial_reference)
-    
-    # %% Validation of Brain Topography
-    # mne topography
-    _, cis_sorted = process_optimized_channel_importances(cis_fitted_with_reference, channel_manual_remove)
-    distribution = utils_feature_loading.read_distribution('seed')
-    plot_joint_topomaps(amps_dict=cis_sorted, distribution_df=distribution, 
-                        title="Topographic Distributions of Channel Importances Inferred from Optimized Models")
-    
-    # %% Validation of Heatmap
-    utils_visualization.draw_joint_heatmap_1d(cis_fitted_with_initial_reference, 
-                                              title="Heatmap of Channel Importances Inferred from Optimized Models", xticklabels=electrodes)
+    plot_joint_topomaps(
+        amps_dict=topomaps, dataset=dataset,
+        title="Topographic Distributions of Channel Importances Inferred from Optimized Models",
+    )
+    utils_visualization.draw_joint_heatmap_1d(
+        with_reference, title="Heatmap of Channel Importances Inferred from Optimized Models",
+        xticklabels=electrodes,
+    )
+    return result
+
+
+if __name__ == "__main__":
+    run_optimization()

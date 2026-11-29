@@ -5,7 +5,8 @@ Created on Fri May 29 22:30:19 2026
 @author: 18307
 """
 
-import os
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 
@@ -14,7 +15,14 @@ import cnn_validation
 from models import models
 
 # %% Competing Methods
+from utils_dmrc.feature_workflow import read_seed_labels, read_seed_window_labels
 from utils import utils_feature_loading
+from utils.utils_feature_loading import read_recording_labels
+from utils.utils_validation import PathDefinition, Validation
+from utils_advanced.label_translation import select_classification_task
+from utils_dmrc.dmrc import param_dmrc
+from utils.utils_fitted_params import read_fitted_params
+from utils.tool_read_params_save_xlsx import save_to_xlsx_fitting, save_to_xlsx_sheet
 def cnn_subnetworks_evaluation_circle_original_cm(feature_cm='pcc', normalization_for_train=False,
                                                   subject_range=range(6,16), experiment_range=range(1,4),
                                                   node_retention_list=None,
@@ -28,7 +36,7 @@ def cnn_subnetworks_evaluation_circle_original_cm(feature_cm='pcc', normalizatio
     
     # for traning and testing in CNN
     # labels
-    labels = utils_feature_loading.read_labels(dataset='seed', header=True)
+    labels = read_seed_labels()
     y = torch.tensor(np.array(labels)).view(-1)
     
     # data and evaluation circle
@@ -39,7 +47,7 @@ def cnn_subnetworks_evaluation_circle_original_cm(feature_cm='pcc', normalizatio
             print(f"Evaluating {subject_id}...")
 
             # CM/H5
-            features = utils_feature_loading.read_fcs('seed', subject_id, feature_cm)
+            features = utils_feature_loading.read_features('seed', subject_id, feature_cm)
             alpha = features['alpha']
             beta = features['beta']
             gamma = features['gamma']
@@ -100,7 +108,7 @@ def cnn_subnetworks_evaluation_circle_original_cm(feature_cm='pcc', normalizatio
     
     # Save
     if save:        
-        folder_name = 'results_(stress_test)_original'
+        folder_name = Path(PathDefinition.ROOT["code"]) / "modeling_vce_residual" / 'results_(stress_test)_original'
         file_name = f'cnn_evaluation(stress_test)_{feature_cm}_origin.xlsx'
         sheet_name = f'nrn_{node_retention_number}'
         
@@ -135,7 +143,7 @@ def cnn_subnetworks_evaluation_circle_competing_signal_level(feature_cm='pcc', n
     # subnetwork extraction----end
     
     # labels
-    labels = utils_feature_loading.read_labels(dataset='seed', header=True)
+    labels = read_seed_labels()
     y = torch.tensor(np.array(labels)).view(-1)
     
     # data and evaluation circle
@@ -207,7 +215,7 @@ def cnn_subnetworks_evaluation_circle_competing_signal_level(feature_cm='pcc', n
 
     # Save
     if save:        
-        folder_name = 'results_(stress_test)_comps'
+        folder_name = Path(PathDefinition.ROOT["code"]) / "modeling_vce_residual" / 'results_(stress_test)_comps'
         file_name = f'cnn_evaluation(stress_test)_{feature_cm}_by_{method}.xlsx'
         sheet_name = f'nrn_{node_retention_number}'
         
@@ -219,8 +227,8 @@ def cnn_subnetworks_evaluation_circle_competing_signal_level(feature_cm='pcc', n
         
     return df_results
 
-import feature_engineering
-from vce_model_fitting_competing import cm_rebuilding_competing
+from utils_dmrc import feature_workflow as feature_engineering
+from utils_dmrc.optimization_dmrc import cm_rebuilding_competing
 def cnn_subnetworks_evaluation_circle_competing_network_level(projection_params={"source": "auto", "type": "3d_euclidean"}, 
                                                               feature_cm='pcc', normalization_for_train=False,
                                                               model='Generalized_Surface_Laplacian', model_fm='basic',
@@ -247,7 +255,7 @@ def cnn_subnetworks_evaluation_circle_competing_network_level(projection_params=
     # subnetwork extraction----end
     
     # labels
-    labels = utils_feature_loading.read_labels(dataset='seed', header=True)
+    labels = read_seed_labels()
     y = torch.tensor(np.array(labels)).view(-1)
     
     # data and evaluation circle
@@ -259,7 +267,7 @@ def cnn_subnetworks_evaluation_circle_competing_network_level(projection_params=
             print(f"Evaluating {subject_id}...")
             
             # CM/H5
-            features = utils_feature_loading.read_fcs('seed', subject_id, feature_cm)
+            features = utils_feature_loading.read_features('seed', subject_id, feature_cm)
             alpha = features['alpha']
             beta = features['beta']
             gamma = features['gamma']
@@ -324,7 +332,7 @@ def cnn_subnetworks_evaluation_circle_competing_network_level(projection_params=
 
     # Save
     if save:        
-        folder_name = 'results_(stress_test)_comps'
+        folder_name = Path(PathDefinition.ROOT["code"]) / "modeling_vce_residual" / 'results_(stress_test)_comps'
         file_name = f'cnn_evaluation(stress_test)_{feature_cm}_by_{model}.xlsx'
         sheet_name = f'nrn_{node_retention_number}'
         
@@ -341,28 +349,30 @@ from connectivity_matrix_rebuilding import cm_rebuilding as cm_rebuild
 def cnn_subnetworks_evaluation_circle_DM_RC(projection_params={"source": "auto", "type": "3d_euclidean"}, 
                                             feature_cm='pcc', normalization_for_train=False,
                                             model='Exponential', model_fm='basic', model_rcm='linear',
-                                            subject_range=range(6,16), experiment_range=range(1,4), 
+                                            subject_range=None, experiment_range=None,
                                             node_retention_list=None,
-                                            save=False):
+                                            save=False, *, dataset="seed", task=None):
+    dataset = Validation.validate_dataset(dataset)
+    if dataset not in ("seed", "yi2014"):
+        raise ValueError("This DMRC evaluation supports SEED and Yi 2014.")
+    task = Validation.validate_classification_task(dataset, task)
+    if subject_range is None:
+        subject_range = range(1, 11) if dataset == "yi2014" else range(6, 16)
+    if experiment_range is None:
+        experiment_range = range(1, 4) if dataset == "seed" else range(1, 2)
+    if dataset == "yi2014" and list(experiment_range) != [1]:
+        raise ValueError("Yi 2014 evaluation requires session ex1.")
     # distance matrix
-    _, dm = feature_engineering.compute_distance_matrix(dataset="seed", projection_params={"type": "3d_euclidean"}, visualize=True)
+    _, dm = feature_engineering.compute_distance_matrix(dataset=dataset, projection_params=projection_params, visualize=True)
     dm = feature_engineering.normalize_matrix(dm)
     
     # parameters for construction of FM and RCM
-    param = read_params(model, model_fm, model_rcm, feature=feature_cm)
+    param = read_params(model, model_fm, model_rcm, feature=feature_cm, dataset=dataset)
     
     # subnetwork extraction----start
-    if node_retention_list is not None:
-        channel_selects = {'gamma': node_retention_list,
-                           'beta': node_retention_list,
-                           'alpha': node_retention_list
-                           }
-        node_retention_number = len(node_retention_list)
+    retained = slice(None) if node_retention_list is None else node_retention_list
+    node_retention_number = dm.shape[0] if node_retention_list is None else len(node_retention_list)
     # subnetwork extraction----end
-    
-    # labels
-    labels = utils_feature_loading.read_labels(dataset='seed', header=True)
-    y = torch.tensor(np.array(labels)).view(-1)
     
     # data and evaluation circle
     all_results_list = []
@@ -373,15 +383,26 @@ def cnn_subnetworks_evaluation_circle_DM_RC(projection_params={"source": "auto",
             print(f"Evaluating {subject_id}...")
             
             # CM/H5
-            features = utils_feature_loading.read_fcs('seed', subject_id, feature_cm)
+            features, metadata = utils_feature_loading.read_features(
+                dataset, subject_id, feature_cm, with_metadata=True
+            )
+            if dataset == "seed":
+                labels, groups = read_seed_window_labels(subject_id, features, metadata)
+                num_classes = 3
+            else:
+                label_frame = read_recording_labels(dataset, subject_id)
+                features, labels, groups, num_classes = select_classification_task(
+                    dataset, features, label_frame, metadata, task=task
+                )
+            y = torch.as_tensor(labels, dtype=torch.long)
             alpha = features['alpha']
             beta = features['beta']
             gamma = features['gamma']
             
             # RCM
-            alpha_rebuilded = cm_rebuild(alpha, dm, param, model, model_fm, model_rcm, False, False)
-            beta_rebuilded = cm_rebuild(beta, dm, param, model, model_fm, model_rcm, False, False)
-            gamma_rebuilded = cm_rebuild(gamma, dm, param, model, model_fm, model_rcm, False, False)
+            alpha_rebuilded = cm_rebuild(alpha, dm, param, model, model_fm, model_rcm, dataset == 'yi2014', False)
+            beta_rebuilded = cm_rebuild(beta, dm, param, model, model_fm, model_rcm, dataset == 'yi2014', False)
+            gamma_rebuilded = cm_rebuild(gamma, dm, param, model, model_fm, model_rcm, dataset == 'yi2014', False)
             
             # Normalization before training
             if normalization_for_train:
@@ -390,16 +411,16 @@ def cnn_subnetworks_evaluation_circle_DM_RC(projection_params={"source": "auto",
                 gamma_rebuilded = feature_engineering.normalize_matrix(gamma_rebuilded)
             
             # subnetworks
-            alpha_rebuilded = alpha_rebuilded[:,channel_selects['alpha'],:][:,:,channel_selects['alpha']]
-            beta_rebuilded = beta_rebuilded[:,channel_selects['beta'],:][:,:,channel_selects['beta']]
-            gamma_rebuilded = gamma_rebuilded[:,channel_selects['gamma'],:][:,:,channel_selects['gamma']]
+            alpha_rebuilded = alpha_rebuilded[:,retained,:][:,:,retained]
+            beta_rebuilded = beta_rebuilded[:,retained,:][:,:,retained]
+            gamma_rebuilded = gamma_rebuilded[:,retained,:][:,:,retained]
             
             x_rebuilded = np.stack((alpha_rebuilded, beta_rebuilded, gamma_rebuilded), axis=1)
             
             # cnn model
-            cnn_model = models.CNN_2layers_adaptive_maxpool_3()
+            cnn_model = models.CNN_2layers_adaptive_maxpool_3(num_classes=num_classes)
             # traning and testing
-            result_RCM = cnn_validation.cnn_cross_validation(cnn_model, x_rebuilded, y)
+            result_RCM = cnn_validation.cnn_cross_validation(cnn_model, x_rebuilded, y, groups=groups)
             
             # Flatten result and add identifier
             result_flat = {'Identifier': subject_id, **result_RCM}
@@ -438,8 +459,10 @@ def cnn_subnetworks_evaluation_circle_DM_RC(projection_params={"source": "auto",
 
     # Save
     if save:        
-        folder_name = 'results_(stress_test)_dmrc'
+        folder_name = Path(PathDefinition.ROOT["code"]) / "modeling_vce_residual" / 'results_(stress_test)_dmrc'
         file_name = f'cnn_evaluation(stress_test)_{model}_{feature_cm}_({model_fm}_fm_{model_rcm}_rcm).xlsx'
+        if dataset != "seed":
+            file_name = f"{dataset}_{task}_{file_name}"
         sheet_name = f'nrn_{node_retention_number}'
         
         save_to_xlsx_sheet(df_results, folder_name, file_name, sheet_name)
@@ -473,72 +496,23 @@ def cnn_subnetworks_eval_circle_rcm_intergrated(model_fm='basic', model_rcm='lin
 
 # %% read parameters/save
 def read_params(model='exponential', model_fm='basic', model_rcm='differ', 
-                method='residual', feature='pcc'):
+                method='residual', feature='pcc', *, dataset='seed'):
+    dataset = Validation.validate_dataset(dataset)
+    if method == "residual" and (model_fm.lower(), model_rcm.lower(), feature.lower()) == ("basic", "linear", "pcc"):
+        return param_dmrc.get(model, include_loss=True, dataset=dataset)
+    if dataset != "seed":
+        raise ValueError(f"No fitted {method} parameters for {dataset}, {feature}, {model_fm}/{model_rcm}.")
     if method == 'residual':
-        identifier = f'dmrc,{model_fm.lower()}_fm_{model_rcm.lower()}_rcm,{feature}'
+        identifier = f'dmrc,{model_fm.lower()}_fm_{model_rcm.lower()}_rcm,{feature.lower()}'
     elif method == 'competing':
-        identifier = f'comps,{model_fm.lower()},{feature}'
+        identifier = f'comps,{model_fm.lower()},{feature.lower()}'
     
-    path_current = os.getcwd()
-    path_fitting_results = os.path.join(path_current, 'parameters_optimized')
-    file_path = os.path.join(path_fitting_results, f'fitted_results({identifier}).xlsx')
-    
-    df = pd.read_excel(file_path).set_index('method')
-    df_dict = df.to_dict(orient='index')
-    
-    model = model.upper()
-    params = df_dict[model]
-    
-    return params
-
-def save_to_xlsx_sheet(df, folder_name, file_name, sheet_name):
-    output_dir = os.path.join(os.getcwd(), folder_name)
-    os.makedirs(output_dir, exist_ok=True)
-    file_path = os.path.join(output_dir, file_name)
-
-    # if file exsist
-    if os.path.exists(file_path):
-        try:
-            # try to read sheet
-            existing_df = pd.read_excel(file_path, sheet_name=sheet_name)
-        except ValueError:
-            # if sheet not exsist then create empty DataFrame
-            existing_df = pd.DataFrame()
-
-        # concat by column
-        df = pd.concat([existing_df, df], ignore_index=True)
-
-        # continuation + replace
-        with pd.ExcelWriter(file_path, engine='openpyxl', mode='a', if_sheet_exists='replace') as writer:
-            df.to_excel(writer, index=False, sheet_name=sheet_name)
     else:
-        # if file not exsist then create
-        with pd.ExcelWriter(file_path, engine='openpyxl', mode='w') as writer:
-            df.to_excel(writer, index=False, sheet_name=sheet_name)
-    
-def save_to_xlsx_fitting(results, subject_range, experiment_range, folder_name, file_name, sheet_name):
-    # calculate average
-    result_keys = results[0].keys()
-    avg_results = {key: np.mean([res[key] for res in results]) for key in result_keys}
-    
-    # save to xlsx
-    # 准备结果数据
-    df_results = pd.DataFrame(results)
-    df_results.insert(0, "Subject-Experiment", [f'sub{i}ex{j}' for i in subject_range for j in experiment_range])
-    df_results.loc["Average"] = ["Average"] + list(avg_results.values())
-    
-    # 构造保存路径
-    path_save = os.path.join(os.getcwd(), folder_name, file_name)
-    
-    # 判断文件是否存在
-    if os.path.exists(path_save):
-        # 追加模式，保留已有 sheet，添加新 sheet
-        with pd.ExcelWriter(path_save, engine='openpyxl', mode='a', if_sheet_exists='replace') as writer:
-            df_results.to_excel(writer, sheet_name=sheet_name, index=False)
-    else:
-        # 新建文件
-        with pd.ExcelWriter(path_save, engine='openpyxl') as writer:
-            df_results.to_excel(writer, sheet_name=sheet_name, index=False)
+        raise ValueError(f'Unsupported fitting method: {method}')
+
+    file_path = Path(PathDefinition.ROOT["code"]) / "modeling_vce_residual" / 'parameters_optimized' / f'fitted_results({identifier}).xlsx'
+    return read_fitted_params(file_path, model)
+
 
 # %% Execute
 ch_index_62 = list(range(1,63))

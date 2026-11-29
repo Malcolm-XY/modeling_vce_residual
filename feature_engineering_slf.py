@@ -4,6 +4,7 @@ Created on Wed Dec 17 13:32:51 2025
 
 @author: 18307
 """
+import h5py
 import numpy as np
 import pandas as pd
 
@@ -11,7 +12,10 @@ import mne
 import time
 
 # %% Filtering Raw EEG
-from utils import utils_eeg_loading
+from pathlib import Path
+
+from utils import utils_basic_reading, utils_eeg_loading
+from utils.utils_validation import PathDefinition, Validation
 def filter_eeg_and_save_circle(dataset, subject_range, experiment_range=None,
                                verbose=True, save=False, apply_filter='surface_laplacian_filtering', kwargs=None):
     # Normalize parameters
@@ -51,21 +55,21 @@ def filter_eeg_seed(identifier, freq=200, save=False, verbose=True, apply_filter
     FileNotFoundError: If the SEED data file cannot be found.
     """
     # Load raw EEG data using the provided utility function
-    eeg = utils_eeg_loading.read_and_parse_seed(identifier)
+    eeg, _, _ = utils_eeg_loading.read_eeg_raw_dataset_and_parse('seed', identifier)
     
     # Construct the output folder path for filtered data
     apply_filter = apply_filter.lower()
     if apply_filter == 'surface_laplacian_filtering':
-        base_path = os.path.abspath(os.path.join(os.getcwd(), "../../Research_Data/SEED/original eeg/Filtered_SLFed_EEG"))
+        base_path = Path(PathDefinition.DATASET_ROOT["seed"]) / "Filtered_SLFed_EEG"
     elif apply_filter == 'spatio_spectral_decomposition':
-        base_path = os.path.abspath(os.path.join(os.getcwd(), "../../Research_Data/SEED/original eeg/Filtered_SSDed_EEG"))
-    os.makedirs(base_path, exist_ok=True)
+        base_path = Path(PathDefinition.DATASET_ROOT["seed"]) / "Filtered_SSDed_EEG"
     
     # Filter the EEG data into different frequency bands
     filtered_eeg_dict = filter_eeg(eeg, freq=freq, verbose=verbose, apply_filter=apply_filter, kwargs=kwargs)
     
     # Save filtered EEG data if requested
     if save:
+        base_path.mkdir(parents=True, exist_ok=True)
         for band, filtered_eeg in filtered_eeg_dict.items():
             path_file = os.path.join(base_path, f"{identifier}_{band}_eeg.fif")
             filtered_eeg.save(path_file, overwrite=True)
@@ -196,7 +200,7 @@ def surface_laplacian_filtering(eeg_data, sampling_rate, dist=None, m=4, _lambda
     _lambda : float
         Regularization parameter for numerical stability. Typical: 1e-5 ~ 1e-3.
     dataset : str
-        Dataset name used by utils_feature_loading.read_distribution().
+        Dataset name used by read_electrode_distribution().
 
     Returns
     -------
@@ -445,8 +449,6 @@ def ssd_filtering(eeg_data, sampling_rate,
 
 # %% Functional Networks
 import os
-import h5py
-from utils import utils_basic_reading
 def read_eeg_filtered(dataset, identifier, freq_band='joint', object_type='pandas_dataframe', folder_name='Filtered_SLFed_EEG'):
     """
     Read filtered EEG data for the specified experiment and frequency band.
@@ -490,14 +492,15 @@ def read_eeg_filtered(dataset, identifier, freq_band='joint', object_type='panda
         raise ValueError(f"Invalid object type: {object_type}. Choose from {', '.join(valid_object_types)}.")
     
     # Construct base path
-    path_parent_parent = os.path.dirname(os.path.dirname(os.getcwd()))
-    base_path = os.path.join(path_parent_parent, 'Research_Data', dataset, 'original eeg', folder_name)
+    base_path = Path(PathDefinition.DATASET_ROOT[Validation.validate_dataset(dataset)]) / folder_name
     
     # Function to process a single frequency band
     def process_band(band):
-        file_path = os.path.join(base_path, f'{identifier}_{band.capitalize()}_eeg.fif')
+        file_path = base_path / f'{identifier}_{band}_eeg.fif'
+        if not file_path.is_file():
+            file_path = base_path / f'{identifier}_{band.capitalize()}_eeg.fif'
         try:
-            raw_data = mne.io.read_raw_fif(file_path, preload=True)
+            raw_data = utils_basic_reading.read_fif(file_path)
         except FileNotFoundError:
             raise FileNotFoundError(f"File not found: {file_path}. Check the path and file existence.")
             
@@ -517,69 +520,60 @@ def read_eeg_filtered(dataset, identifier, freq_band='joint', object_type='panda
     else:
         return process_band(freq_band)
 
+_FILTERED_FEATURE_TYPES = {
+    "functional connectivity_slf": "functional_connectivity_csd",
+    "functional_connectivity_slfed": "functional_connectivity_csd",
+    "functional_connectivity_ssded": "functional_connectivity_ssd",
+    "functional_connectivity_csd": "functional_connectivity_csd",
+    "functional_connectivity_ssd": "functional_connectivity_ssd",
+}
+
+
+def _filtered_feature_directory(dataset, feature, folder_name, file_type=".h5"):
+    dataset = Validation.validate_dataset(dataset)
+    feature = Validation.validate_feature(feature)
+    if file_type not in (".h5", ".mat"):
+        raise ValueError(f"Unsupported feature file type: {file_type}")
+    stage = _FILTERED_FEATURE_TYPES[folder_name.lower()]
+    return Path(PathDefinition.DATASET_ROOT[dataset]) / stage / f"{feature}_{file_type[1:]}"
+
+
 def read_fcs(dataset, identifier, feature, band='joint', file_type='.h5', folder_name='functional connectivity_slf'):
-    """
-    Reads functional connectivity (FCS) data from a file (HDF5 or MAT format).
+    folder = _filtered_feature_directory(dataset, feature, folder_name, file_type)
+    path = folder / f"{Validation.validate_identifier(identifier)}{file_type}"
+    band = Validation.validate_bands(band)
+    if file_type == ".h5" and band != "joint":
+        with h5py.File(path, "r") as file:
+            return file[band][()] if band in file else {}
+    data = utils_basic_reading.load_file(path)
+    return data if band == "joint" else data.get(band, {})
 
-    Parameters:
-    - dataset (str): Dataset name (e.g., 'SEED').
-    - identifier (str): Subject or experiment identifier.
-    - feature (str): Feature type (e.g., 'pcc', 'pli').
-    - band (str): Frequency band to extract (default: 'joint').
-    - file_type (str): File extension indicating format, either '.h5' or '.mat'.
-
-    Returns:
-    - dict: FCS data for the specified band. If the band is not found, returns an empty dict.
-    
-    Raises:
-    - ValueError: If the specified file_type is unsupported.
-    - FileNotFoundError: If the corresponding file does not exist.
-    """
-    dataset = dataset.upper()
-    identifier = identifier.lower()
-    feature = feature.lower()
-    band = band.lower()
-
-    base_path = os.path.abspath(os.path.join(os.getcwd(), "../.."))
-    base_dir = os.path.join(base_path, 'Research_Data', dataset, folder_name)
-
-    if file_type == '.h5':
-        path_file = os.path.join(base_dir, f'{feature}_h5', f"{identifier}.h5")
-        fcs_data = utils_basic_reading.read_hdf5(path_file)
-    elif file_type == '.mat':
-        path_file = os.path.join(base_dir, f'{feature}_mat', f"{identifier}.mat")
-        fcs_data = utils_basic_reading.read_mat(path_file)
-    else:
-        raise ValueError(f"Unsupported file_type: {file_type}. Supported types are '.h5' and '.mat'.")
-
-    return fcs_data if band == 'joint' else fcs_data.get(band, {})
 
 def read_fcs_global_average(dataset, feature, band='joint', sub_range=range(1, 16), folder_name='functional connectivity_slf'):
-    dataset, feature, band = dataset.upper(), feature.lower(), band.lower()
-    path_parent_parent = os.path.dirname(os.path.dirname(os.getcwd()))
-    path_file = os.path.join(path_parent_parent, 'Research_Data', dataset, folder_name, 
-                             f'{feature}_h5', f'global_averaged_{sub_range.stop-1}_15.h5')
-    fcs_temp = utils_basic_reading.read_hdf5(path_file)
-    return fcs_temp if band == 'joint' else fcs_temp.get(band, {})
+    if not sub_range or sub_range.step != 1:
+        raise ValueError("Averages require a nonempty contiguous subject range.")
+    session = 3 if Validation.validate_dataset(dataset) == "seed" else 1
+    folder = _filtered_feature_directory(dataset, feature, folder_name)
+    path = folder / f"avg_sub{sub_range.start}ex1_sub{sub_range[-1]}ex{session}.h5"
+    if not path.is_file() and sub_range.start == 1:
+        path = folder / f"global_averaged_{sub_range[-1]}_15.h5"
+        if not path.is_file() and path.with_stem(path.stem + "_").is_file():
+            path = path.with_stem(path.stem + "_")
+    data = utils_basic_reading.read_hdf5(path)
+    band = Validation.validate_bands(band)
+    return data if band == "joint" else data.get(band, {})
+
 
 def save_results(dataset, feature, identifier, data, folder_name='functional connectivity_slf'):
-    """Saves functional connectivity matrices to an HDF5 file."""
-    path_parent = os.path.dirname(os.getcwd())
-    path_parent_parent = os.path.dirname(path_parent)
-    base_path = os.path.join(path_parent_parent, 'Research_Data', dataset, folder_name, f'{feature}_h5')
-    os.makedirs(base_path, exist_ok=True)
-    
-    file_path = os.path.join(base_path, f"{identifier}.h5")
-    with h5py.File(file_path, 'w') as f:
-        if isinstance(data, dict):  # Joint band case
-            for band, matrix in data.items():
-                f.create_dataset(band, data=matrix, compression="gzip")
-        else:  # Single band case
-            f.create_dataset("connectivity", data=data, compression="gzip")
+    folder = _filtered_feature_directory(dataset, feature, folder_name)
+    folder.mkdir(parents=True, exist_ok=True)
+    bands = data if isinstance(data, dict) else {"connectivity": data}
+    with h5py.File(folder / f"{identifier}.h5", "w") as file:
+        for band, matrix in bands.items():
+            file.create_dataset(band, data=matrix, compression="gzip")
 
-    print(f"Data saved to {file_path}")
 
-from feature_engineering import compute_corr_matrices, compute_plv_matrices
+from feature_engineering import compute_pcc_matrices as compute_corr_matrices, compute_plv_matrices
 def fc_matrices_circle_vc_filtered(dataset, subject_range=range(1, 2), experiment_range=range(1, 2),
                                    feature='pcc', band='joint', method='surface_laplacian_filtering', save=False, verbose=True):
     """
@@ -676,7 +670,8 @@ def fc_matrices_circle_vc_filtered(dataset, subject_range=range(1, 2), experimen
                 print(f"Experiment {identifier} completed in {experiment_duration:.2f} seconds")
 
             if save:
-                save_results(dataset, feature, identifier, fc_matrices[identifier], folder_name=save_folder)
+                save_results(dataset, feature, identifier, fc_matrices[identifier] if band == 'joint'
+                             else {band: fc_matrices[identifier]}, folder_name=save_folder)
 
     total_time = time.time() - start_time
     avg_experiment_time = total_experiment_time / experiment_count if experiment_count else 0
@@ -790,8 +785,7 @@ def compute_average_fcs(dataset, subjects=range(1, 2), experiments=range(1, 2),
 if __name__ == '__main__':
     # %% Surface Laplacian Filtering
     # slf eeg
-    # from utils import utils_feature_loading
-    # dist = utils_feature_loading.read_distribution('seed', 'auto', header=True)
+    # import h5py
     # filter_eeg_and_save_circle('seed', subject_range=range(1,2), experiment_range=range(1,2), 
     #                            verbose=True, save=False, apply_filter='surface_laplacian_filtering',
     #                            kwargs={"dist": dist, "m": 4, "_lambda": 1e-4})

@@ -6,6 +6,7 @@ Created on Mon Mar  3 16:38:27 2025
 """
 import os
 import h5py
+import mne
 import scipy
 import numpy as np
 import pandas as pd
@@ -48,6 +49,7 @@ def read_xlsx(path_file):
     dfs = {sheet: xls.parse(sheet) for sheet in xls.sheet_names}
     return dfs
 
+import pickle
 def read_hdf5(path_file):
     """
     Reads an HDF5 file and returns its contents as a dictionary.
@@ -71,6 +73,17 @@ def read_hdf5(path_file):
     except OSError:
         raise TypeError(f"File '{path_file}' is not in HDF5 format.")
 
+def read_dat(path_file):
+    if not os.path.exists(path_file):
+        raise FileNotFoundError(f"File not found: {path_file}")
+        
+    try:
+        with open(path_file, "rb") as file:
+            dataset = pickle.load(file, encoding="latin1")
+            return dataset
+    except OSError:
+        raise TypeError(f"File '{path_file}' is not in DAT format.")
+        
 def read_mat(path_file, simplify=True):
     """
     Reads a MATLAB .mat file, supporting both HDF5 and older formats.
@@ -130,9 +143,103 @@ def simplify_mat_structure(data):
         return np.squeeze(data)
     return data
 
+def read_bdf(path_file, preload=True):
+    """
+    Reads a BioSemi BDF file using MNE.
+
+    Parameters
+    ----------
+    path_file : str
+        Path to the .bdf file.
+    preload : bool
+        Whether to preload data into memory.
+
+    Returns
+    -------
+    mne.io.Raw
+        MNE Raw object.
+    """
+    if not os.path.exists(path_file):
+        raise FileNotFoundError(f"File not found: {path_file}")
+
+    try:
+        return mne.io.read_raw_bdf(
+            path_file,
+            preload=preload,
+            verbose=False
+        )
+    except Exception as e:
+        raise TypeError(f"Failed to read BDF file '{path_file}': {e}")
+
+def read_fif(path_file, preload=True):
+    """
+    Reads an MNE FIF file.
+
+    Parameters
+    ----------
+    path_file : str
+        Path to the .fif file.
+    preload : bool
+        Whether to preload data into memory.
+
+    Returns
+    -------
+    mne.io.Raw
+        MNE Raw object.
+    """
+    if not os.path.exists(path_file):
+        raise FileNotFoundError(f"File not found: {path_file}")
+
+    try:
+        return mne.io.read_raw_fif(
+            path_file,
+            preload=preload,
+            verbose=False
+        )
+    except Exception as e:
+        raise TypeError(f"Failed to read FIF file '{path_file}': {e}")
+
+from pathlib import Path
+def load_file(path_file, simplify=True, preload=True):
+    if not os.path.exists(path_file):
+        raise FileNotFoundError(f"File not found: {path_file}")
+    
+    def get_file_extension(path_file):
+        path = Path(path_file)
+        suffixes = path.suffixes
+    
+        if suffixes[-2:] == [".fif", ".gz"]:
+            return ".fif.gz"
+    
+        return path.suffix.lower()
+    
+    extension = get_file_extension(path_file)
+
+    readers = {
+        ".mat": lambda path: read_mat(path, simplify=simplify),
+        ".h5": read_hdf5,
+        ".hdf5": read_hdf5,
+        ".dat": read_dat,
+        ".bdf": lambda path: read_bdf(path, preload=preload),
+        ".fif": lambda path: read_fif(path, preload=preload),
+        ".fif.gz": lambda path: read_fif(path, preload=preload),
+    }
+
+    try:
+        return readers[extension](path_file)
+    except KeyError:
+        raise ValueError(
+            f"Unsupported file format '{extension}'. "
+            f"Supported formats: {', '.join(readers)}"
+        )
+
 # %% Tools
 import re
 
 def get_last_number(text):
     matches = re.findall(r'\d+', text)
     return int(matches[-1]) if matches else None
+
+def get_first_number(text):
+    matches = re.findall(r'\d+', text)
+    return int(matches[0]) if matches else None

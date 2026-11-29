@@ -11,7 +11,7 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader, TensorDataset #, Subset
 from sklearn.metrics import accuracy_score, f1_score, recall_score
-from sklearn.model_selection import StratifiedKFold, train_test_split
+from sklearn.model_selection import StratifiedGroupKFold, StratifiedKFold, train_test_split
 
 # %% CNN
 def set_seed(seed: int) -> None:
@@ -571,7 +571,7 @@ def cnn_validation_(model, X, y, partition_ratio=0.8, partitioning="sequential",
 
 def cnn_cross_validation(model, X, y, folds=5, batch_size=128, epochs=30,
                          learning_rate=5e-4, seed=42, stratified=False,
-                         stratified_shuffle=False):
+                         stratified_shuffle=False, *, groups=None):
     """
     Perform k-fold cross-validation on a PyTorch model.
 
@@ -588,9 +588,9 @@ def cnn_cross_validation(model, X, y, folds=5, batch_size=128, epochs=30,
             StratifiedKFold so that class proportions are approximately
             preserved in every validation fold. If False, preserve the
             original sequential K-fold split. Default is False.
-        stratified_shuffle (bool, optional): Shuffle samples before
-            stratification. This only applies when ``stratified=True``.
-            Default is False, which preserves the within-class sample order.
+        stratified_shuffle (bool, optional): Shuffle during stratified splitting.
+        groups (array-like, optional): Trial ID per sample. Windows from
+            a trial share a fold when trial IDs are supplied.
 
     Returns:
         dict: A dictionary containing average metrics across all folds.
@@ -607,7 +607,19 @@ def cnn_cross_validation(model, X, y, folds=5, batch_size=128, epochs=30,
     if folds < 2 or folds > total_len:
         raise ValueError("folds must be between 2 and the number of samples.")
 
-    if stratified:
+    if groups is not None:
+        groups = np.asarray(groups)
+        labels_np = y_tensor.cpu().numpy()
+        if groups.shape != (total_len,):
+            raise ValueError("Expected one trial ID per window.")
+        if any(np.unique(groups[labels_np == label]).size < folds for label in np.unique(labels_np)):
+            raise ValueError("Each class needs at least one trial per validation fold.")
+        splitter = StratifiedGroupKFold(
+            n_splits=folds, shuffle=stratified_shuffle,
+            random_state=seed if stratified_shuffle else None,
+        )
+        split_indices = list(splitter.split(np.zeros(total_len), labels_np, groups))
+    elif stratified:
         labels_np = y_tensor.cpu().numpy()
         splitter = StratifiedKFold(
             n_splits=folds,
@@ -625,7 +637,7 @@ def cnn_cross_validation(model, X, y, folds=5, batch_size=128, epochs=30,
         print(f"Fold {fold + 1}/{folds}")
         model.load_state_dict(initial_state)
         
-        if stratified:
+        if stratified or groups is not None:
             train_idx, val_idx = split_indices[fold]
             train_idx = train_idx.tolist()
             val_idx = val_idx.tolist()

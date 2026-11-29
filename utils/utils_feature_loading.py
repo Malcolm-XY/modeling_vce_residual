@@ -6,114 +6,150 @@ Created on Sat Mar  1 00:17:25 2025
 """
 
 import os
+from pathlib import Path
+
+import h5py
+import numpy as np
+import pandas as pd
 
 from . import utils_basic_reading
+from .utils_validation import Validation, PathDefinition
 
 # %% Read Feature Functions
-def read_cfs(dataset, identifier, feature, band='joint', file_type='.h5'):
+def read_features(dataset, identifier, feature, 
+                  feature_type="functional_connectivity", band="joint", *, with_metadata=False):
     """
-    Reads channel feature data (CFS) from a file (.h5 or .mat).
-
-    Parameters:
-    - dataset (str): Dataset name (e.g., 'SEED').
-    - identifier (str): Subject or experiment identifier.
-    - feature (str): Feature type (e.g., 'power', 'entropy').
-    - band (str): Frequency band (default: 'joint').
-    - file_type (str): File extension indicating format, either '.h5' or '.mat'.
-
-    Returns:
-    - dict: Parsed CFS data for the specified band. If the band is not found, returns an empty dict.
+    dataset: str, "seed", "dreamer", "deap";
+    identifier: str, "sub<number>ex<number>" for connectivity matrices;
+    identifier: str, "avg_sub<number>ex<number>_sub<number>ex<number>" 
+                for global averaged connectivity matrices;
+    feature: str, functional connectivity or channel feature, "pcc", "plv", ......;
+    """
+    # Validation
+    dataset = Validation.validate_dataset(dataset)
+    feature = Validation.validate_feature(feature)
+    band = Validation.validate_bands(band)
+    identifier = Validation.validate_identifier(identifier)
+    stage = Validation.validate_file_stages(feature_type)
     
-    Raises:
-    - ValueError: If the specified file_type is unsupported.
-    - FileNotFoundError: If the file does not exist.
-    """
-    dataset = dataset.upper()
-    identifier = identifier.lower()
-    feature = feature.lower()
-    band = band.lower()
-
-    base_path = os.path.abspath(os.path.join(os.getcwd(), "../.."))
-    base_dir = os.path.join(base_path, 'Research_Data', dataset, 'channel features')
-
-    if file_type == '.h5':
-        path_file = os.path.join(base_dir, f'{feature}_h5', f"{identifier}.h5")
-        cfs_data = utils_basic_reading.read_hdf5(path_file)
-    elif file_type == '.mat':
-        path_file = os.path.join(base_dir, f'{feature}_mat', f"{identifier}.mat")
-        cfs_data = utils_basic_reading.read_mat(path_file)
-    else:
-        raise ValueError(f"Unsupported file_type: {file_type}. Supported types are '.h5' and '.mat'.")
-
-    return cfs_data if band == 'joint' else cfs_data.get(band, {})
-
-def read_fcs(dataset, identifier, feature, band='joint', file_type='.h5'):
-    """
-    Reads functional connectivity (FCS) data from a file (HDF5 or MAT format).
-
-    Parameters:
-    - dataset (str): Dataset name (e.g., 'SEED').
-    - identifier (str): Subject or experiment identifier.
-    - feature (str): Feature type (e.g., 'pcc', 'pli').
-    - band (str): Frequency band to extract (default: 'joint').
-    - file_type (str): File extension indicating format, either '.h5' or '.mat'.
-
-    Returns:
-    - dict: FCS data for the specified band. If the band is not found, returns an empty dict.
+    # Path
+    path_read_folder = PathDefinition.retrieve_path(stage, dataset, feature)
+    path_read_file = os.path.join(path_read_folder, f"{identifier}.h5")
     
-    Raises:
-    - ValueError: If the specified file_type is unsupported.
-    - FileNotFoundError: If the corresponding file does not exist.
-    """
-    dataset = dataset.upper()
-    identifier = identifier.lower()
-    feature = feature.lower()
-    band = band.lower()
+    if with_metadata:
+        with h5py.File(path_read_file, "r") as file:
+            if band == "joint":
+                data = {key: file[key][()] for key in file}
+            else:
+                data = file[band][()] if band in file else {}
+            return data, dict(file.attrs)
 
-    base_path = os.path.abspath(os.path.join(os.getcwd(), "../.."))
-    base_dir = os.path.join(base_path, 'Research_Data', dataset, 'functional connectivity')
-
-    if file_type == '.h5':
-        path_file = os.path.join(base_dir, f'{feature}_h5', f"{identifier}.h5")
-        fcs_data = utils_basic_reading.read_hdf5(path_file)
-    elif file_type == '.mat':
-        path_file = os.path.join(base_dir, f'{feature}_mat', f"{identifier}.mat")
-        fcs_data = utils_basic_reading.read_mat(path_file)
-    else:
-        raise ValueError(f"Unsupported file_type: {file_type}. Supported types are '.h5' and '.mat'.")
-
-    return fcs_data if band == 'joint' else fcs_data.get(band, {})
-
-def read_fcs_global_average(dataset, feature, band='joint', sub_range=range(1, 16)):
-    dataset, feature, band = dataset.upper(), feature.lower(), band.lower()
-    path_parent_parent = os.path.dirname(os.path.dirname(os.getcwd()))
-    path_file = os.path.join(path_parent_parent, 'Research_Data', dataset, 'functional connectivity', 
-                             f'{feature}_h5', f'global_averaged_{sub_range.stop-1}_15.h5')
-    fcs_temp = utils_basic_reading.read_hdf5(path_file)
-    return fcs_temp if band == 'joint' else fcs_temp.get(band, {})
+    data = utils_basic_reading.load_file(path_read_file)
+    return data if band == "joint" else data.get(band, {})
 
 # %% Read Labels Functions
-def read_labels(dataset, header=False):
-    """
-    Reads emotion labels for a specified dataset.
-    
-    Parameters:
-    - dataset (str): The dataset name (e.g., 'SEED', 'DREAMER').
-    
-    Returns:
-    - pd.DataFrame: DataFrame containing label data.
-    
-    Raises:
-    - ValueError: If the dataset is not supported.
-    """
-    path_parent_parent = os.path.dirname(os.path.dirname(os.getcwd()))
-    if dataset.lower() == 'seed':
-        path_labels = os.path.join(path_parent_parent, 'Research_Data', 'SEED', 'labels', 'labels_seed.txt')
-    elif dataset.lower() == 'dreamer':
-        path_labels = os.path.join(path_parent_parent, 'Research_Data', 'DREAMER', 'labels', 'labels_dreamer.txt')
+def labels_upsampling(labels, durations: int | list):
+    is_df = isinstance(labels, pd.DataFrame)
+    values = np.asarray(labels)
+
+    if isinstance(durations, (int, np.integer)):
+        durations = np.full(len(values), durations)
     else:
-        raise ValueError('Currently only support SEED and DREAMER')
-    return utils_basic_reading.read_txt(path_labels, header)
+        durations = np.asarray(durations)
+
+    if durations.ndim != 1 or len(durations) != len(values):
+        raise ValueError("durations must have the same length as labels.")
+
+    if (
+        not np.issubdtype(durations.dtype, np.number)
+        or not np.all(np.isfinite(durations))
+        or np.any(durations < 0)
+        or not np.all(durations == np.floor(durations))
+    ):
+        raise ValueError("durations must contain non-negative integers.")
+
+    durations = durations.astype(int)
+    result = np.repeat(values, durations, axis=0)
+
+    if is_df:
+        result = pd.DataFrame(
+            result,
+            index=labels.index.repeat(durations),
+            columns=labels.columns
+        )
+
+        result["trial"] = np.repeat(
+            np.arange(len(labels)),
+            durations
+        )
+
+    return result
+
+def _read_recording_labels(path):
+    frame = utils_basic_reading.read_txt(path, header=True)
+    if "label_type" in frame:
+        types = frame.pop("label_type")
+        if types.nunique(dropna=False) != 1 or types.iloc[0] not in ("class", "rating"):
+            raise ValueError(f"Expected a single label_type of class or rating in {path}")
+        label_type = types.iloc[0]
+    else:
+        # Older recording files used duration only for ratings.
+        label_type = "rating" if "duration" in frame else "class"
+
+    if label_type == "rating" and "duration" not in frame:
+        raise ValueError(f"Rating labels require a duration column in {path}")
+    if frame.drop(columns="duration", errors="ignore").empty:
+        raise ValueError(f"No labels found in {path}")
+    return label_type, frame
+
+
+def read_recording_labels(dataset, identifier="sub1ex1", *,
+                          global_average=False, per_trial=False):
+    """Return raw labels with zero-based trial indices, expanded by duration by default."""
+    dataset = Validation.validate_dataset(dataset)
+    identifier = Validation.validate_identifier(identifier)
+    folder = Path(PathDefinition.retrieve_path("labels", dataset))
+    label_type, labels = _read_recording_labels(folder / f"{identifier}.txt")
+    durations = labels.pop("duration") if "duration" in labels else None
+
+    if global_average:
+        recordings = [
+            path for path in sorted(folder.glob("*.txt"))
+            if Validation.IDENTIFIER_PATTERN.fullmatch(path.stem)
+            or Validation.IDENTIFIER_PATTERN_1.fullmatch(path.stem)
+        ]
+        if not recordings:
+            raise FileNotFoundError(f"No recording labels found in {folder}")
+        ratings = []
+        for path in recordings:
+            other_type, other = _read_recording_labels(path)
+            if other_type != label_type:
+                raise ValueError(f"Inconsistent label_type in {path}")
+            other = other.drop(columns="duration", errors="ignore")
+            if label_type == "class":
+                if not labels.equals(other):
+                    raise ValueError(f"Global averaging requires identical class labels across recordings: {path}")
+            else:
+                if not other.columns.equals(labels.columns) or len(other) != len(labels):
+                    raise ValueError(f"Inconsistent rating columns or row count in {path}")
+                ratings.append(other.to_numpy(dtype=float))
+
+        if label_type == "rating":
+            labels = pd.DataFrame(np.mean(ratings, axis=0), index=labels.index, columns=labels.columns)
+
+    if label_type == "rating":
+        # Infer the scale from all trial ratings before selecting a column or expanding.
+        scale_max = 9 if labels.to_numpy(dtype=float).max() > 5 else 5
+
+    if per_trial or durations is None:
+        result = labels.assign(trial=np.arange(len(labels)))
+    else:
+        result = labels_upsampling(labels, durations).reset_index(drop=True)
+    result.attrs["label_type"] = label_type
+    if label_type == "rating":
+        result.attrs["scale_max"] = scale_max
+    return result
+
 
 # %% Read Distributions
 def read_distribution(dataset, mapping_method='auto', header=True):
@@ -149,7 +185,7 @@ def read_distribution(dataset, mapping_method='auto', header=True):
         raise ValueError(f"Invalid mapping method: {mapping_method}. Choose from {', '.join(valid_mapping_methods)}.")
 
     # Define the base path
-    base_path = os.path.abspath(os.path.join(os.getcwd(), "../../Research_Data", dataset, "electrode_distributions"))
+    base_path = os.path.abspath(os.path.join(os.getcwd(), "../../Research_Data", dataset, "electrode distribution"))
 
     # Determine the correct file based on dataset and mapping method
     file_map = {
@@ -169,77 +205,3 @@ def read_distribution(dataset, mapping_method='auto', header=True):
     distribution = utils_basic_reading.read_txt(path_distr, header)
     
     return distribution
-
-# %% Read Channel Rankings
-def read_ranking(ranking='all'):
-    """
-    Read electrode ranking information from a predefined Excel file.
-    
-    Parameters:
-    ranking (str): The type of ranking to return. Options:
-                  - 'label_driven_mi'
-                  - 'data_driven_mi'
-                  - 'data_driven_pcc' 
-                  - 'data_driven_plv'
-                  - 'all': returns all rankings (default)
-    
-    Returns:
-    pandas.DataFrame or pandas.Series: The requested ranking data.
-    
-    Raises:
-    ValueError: If an invalid ranking type is specified.
-    FileNotFoundError: If the ranking file cannot be found.
-    """
-    import os
-    
-    # Valid ranking options
-    valid_rankings = ['label_driven_mi', 'data_driven_mi', 'data_driven_pcc', 'data_driven_plv', 'all']
-    
-    # Validate input
-    if ranking not in valid_rankings:
-        raise ValueError(f"Invalid ranking type: '{ranking}'. Choose from {', '.join(valid_rankings)}.")
-    
-    # Define path
-    path_current = os.getcwd()
-    path_ranking = os.path.join(path_current, 'Distribution', 'electrodes_ranking.xlsx')
-    
-    # Check if file exists
-    if not os.path.exists(path_ranking):
-        raise FileNotFoundError(f"Ranking file not found at: {path_ranking}")
-    
-    try:
-        # Read xlsx; electrodes ranking
-        if ranking == 'all':
-            result = utils_basic_reading.read_xlsx(path_ranking)
-        else:
-            result = utils_basic_reading.read_xlsx(path_ranking)[ranking]
-            
-        return result
-    
-    except KeyError:
-        raise KeyError(f"Ranking type '{ranking}' not found in the Excel file.")
-    except Exception as e:
-        raise Exception(f"Error reading ranking data: {str(e)}")
-
-# %% Example Usage
-if __name__ == "__main__":
-    # %% cfs
-    dataset, experiment_sample, feature_sample, freq_sample = 'seed', 'sub1ex1', 'de_LDS', 'joint'
-    seed_cfs_sample = read_cfs(dataset, experiment_sample, feature_sample, freq_sample)
-    
-    # %% fcs
-    dataset, experiment_sample, feature_sample, freq_sample = 'seed', 'sub1ex1', 'pcc', 'joint'
-    seed_fcs_sample_seed = read_fcs(dataset, experiment_sample, feature_sample, freq_sample)
-    
-    dataset, experiment_sample = 'dreamer', 'sub1'
-    seed_fcs_sample_dreamer = read_fcs(dataset, experiment_sample, feature_sample, freq_sample)
-    
-    # %% read labels
-    labels_seed_ = read_labels('seed')
-    labels_dreamer_ = read_labels('dreamer')
-
-    # %% Read Distribution
-    distribution = read_distribution(dataset='seed')
-    
-    # %% Read Ranking
-    ranking = read_ranking()

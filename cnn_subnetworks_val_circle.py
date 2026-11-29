@@ -4,7 +4,8 @@ Created on Thu May 22 09:21:23 2025
 
 @author: usouu
 """
-import os
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 
@@ -13,13 +14,17 @@ import cnn_validation
 from models import models
 
 # %% Competing Methods
+from utils.utils_validation import PathDefinition
+from utils_dmrc.feature_workflow import read_average_features, read_seed_labels, read_seed_window_labels
 from utils import utils_feature_loading
+from utils.utils_fitted_params import read_subnetwork_params
+from utils.tool_read_params_save_xlsx import save_to_xlsx_fitting, save_to_xlsx_sheet
 def cnn_subnetworks_evaluation_circle_original_cm(selection_rate=1, feature_cm='pcc', 
                                                  subject_range=range(6,16), experiment_range=range(1,4), 
                                                  subnetworks_extract='read', subnetworks_exrtact_basis=range(1,6),
                                                  save=False):
     if subnetworks_extract == 'read':
-        fcs_global_averaged = utils_feature_loading.read_fcs_global_average('seed', feature_cm, sub_range=subnetworks_exrtact_basis)
+        fcs_global_averaged = read_average_features('seed', feature_cm, sub_range=subnetworks_exrtact_basis)
         alpha_global_averaged = fcs_global_averaged['alpha']
         beta_global_averaged = fcs_global_averaged['beta']
         gamma_global_averaged = fcs_global_averaged['gamma']
@@ -42,7 +47,7 @@ def cnn_subnetworks_evaluation_circle_original_cm(selection_rate=1, feature_cm='
                 print(f"Evaluating {subject_id}...")
     
                 # CM/H5
-                features = utils_feature_loading.read_fcs('seed', subject_id, feature_cm)
+                features = utils_feature_loading.read_features('seed', subject_id, feature_cm)
                 alpha = features['alpha']
                 beta = features['beta']
                 gamma = features['gamma']
@@ -74,7 +79,7 @@ def cnn_subnetworks_evaluation_circle_original_cm(selection_rate=1, feature_cm='
     
     # for traning and testing in CNN
     # labels
-    labels = utils_feature_loading.read_labels(dataset='seed', header=True)
+    labels = read_seed_labels()
     y = torch.tensor(np.array(labels)).view(-1)
    
     # data and evaluation circle
@@ -85,7 +90,7 @@ def cnn_subnetworks_evaluation_circle_original_cm(selection_rate=1, feature_cm='
             print(f"Evaluating {subject_id}...")
 
             # CM/H5
-            features = utils_feature_loading.read_fcs('seed', subject_id, feature_cm)
+            features = utils_feature_loading.read_features('seed', subject_id, feature_cm)
             alpha = features['alpha']
             beta = features['beta']
             gamma = features['gamma']
@@ -121,7 +126,7 @@ def cnn_subnetworks_evaluation_circle_original_cm(selection_rate=1, feature_cm='
     
     # Save
     if save:        
-        folder_name = 'results_cnn_subnetwork_evaluation'
+        folder_name = Path(PathDefinition.ROOT["code"]) / "modeling_vce_residual" / 'results_cnn_subnetwork_evaluation'
         file_name = f'cnn_validation_SubRCM_{feature_cm}_origin.xlsx'
         sheet_name = f'sr_{selection_rate}'
         
@@ -150,7 +155,7 @@ def cnn_subnetworks_evaluation_circle_competing_signal_level(feature_cm='pcc',
         folder_name='functional_connectivity_ssded'
         
     if subnetworks_extract == 'unify_index':
-        fcs_global_averaged = utils_feature_loading.read_fcs_global_average('seed', feature_cm, 'joint', subnets_exrtact_basis_sub)
+        fcs_global_averaged = read_average_features('seed', feature_cm, 'joint', subnets_exrtact_basis_sub)
         
     elif subnetworks_extract == 'separate_index':
         fcs_global_averaged = read_fcs_global_slf('seed', feature_cm, 'joint', subnets_exrtact_basis_sub, folder_name)
@@ -174,7 +179,7 @@ def cnn_subnetworks_evaluation_circle_competing_signal_level(feature_cm='pcc',
     # subnetwork extraction----end
     
     # labels
-    labels = utils_feature_loading.read_labels(dataset='seed', header=True)
+    labels = read_seed_labels()
     y = torch.tensor(np.array(labels)).view(-1)
     
     # data and evaluation circle
@@ -222,7 +227,7 @@ def cnn_subnetworks_evaluation_circle_competing_signal_level(feature_cm='pcc',
     
     # Save
     if save:
-        folder_name = 'results_cnn_subnetwork_evaluation'
+        folder_name = Path(PathDefinition.ROOT["code"]) / "modeling_vce_residual" / 'results_cnn_subnetwork_evaluation'
         file_name = f'cnn_validation_SubRCM_{feature_cm}_by_{method}_rcm.xlsx'
         sheet_name = f'sr_{selection_rate}'
         
@@ -234,8 +239,8 @@ def cnn_subnetworks_evaluation_circle_competing_signal_level(feature_cm='pcc',
         
     return df_results
 
-import feature_engineering
-from vce_model_fitting_competing import cm_rebuilding_competing
+from utils_dmrc import feature_workflow as feature_engineering
+from utils_dmrc.optimization_dmrc import cm_rebuilding_competing
 def cnn_subnetworks_evaluation_circle_competing_network_level(projection_params={"source": "auto", "type": "3d_euclidean"}, 
                                                               feature_cm='pcc', 
                                                               model='Generalized_Surface_Laplacian', model_fm='basic',
@@ -255,7 +260,7 @@ def cnn_subnetworks_evaluation_circle_competing_network_level(projection_params=
     
     # subnetwork extraction----start
     if subnetworks_extract == 'unify_index':
-        fcs_global_averaged = utils_feature_loading.read_fcs_global_average('seed', feature_cm, 'joint',
+        fcs_global_averaged = read_average_features('seed', feature_cm, 'joint',
                                                                             subnets_exrtact_basis_sub)
         alpha_global_averaged = fcs_global_averaged['alpha']
         beta_global_averaged = fcs_global_averaged['beta']
@@ -267,7 +272,7 @@ def cnn_subnetworks_evaluation_circle_competing_network_level(projection_params=
         
         channel_importances = {'gamma': strength_gamma, 'beta': strength_beta, 'alpha': strength_alpha}
     elif subnetworks_extract == 'separate_index':
-        fcs_global_averaged = utils_feature_loading.read_fcs_global_average('seed', feature_cm, 'joint',
+        fcs_global_averaged = read_average_features('seed', feature_cm, 'joint',
                                                                             subnets_exrtact_basis_sub)
         alpha_global_averaged = fcs_global_averaged['alpha']
         beta_global_averaged = fcs_global_averaged['beta']
@@ -295,7 +300,7 @@ def cnn_subnetworks_evaluation_circle_competing_network_level(projection_params=
     # subnetwork extraction----end
     
     # labels
-    labels = utils_feature_loading.read_labels(dataset='seed', header=True)
+    labels = read_seed_labels()
     y = torch.tensor(np.array(labels)).view(-1)
     
     # data and evaluation circle
@@ -307,7 +312,7 @@ def cnn_subnetworks_evaluation_circle_competing_network_level(projection_params=
             print(f"Evaluating {subject_id}...")
             
             # CM/H5
-            features = utils_feature_loading.read_fcs('seed', subject_id, feature_cm)
+            features = utils_feature_loading.read_features('seed', subject_id, feature_cm)
             alpha = features['alpha']
             beta = features['beta']
             gamma = features['gamma']
@@ -348,7 +353,7 @@ def cnn_subnetworks_evaluation_circle_competing_network_level(projection_params=
     
     # Save
     if save:
-        folder_name = 'results_cnn_subnetwork_evaluation'
+        folder_name = Path(PathDefinition.ROOT["code"]) / "modeling_vce_residual" / 'results_cnn_subnetwork_evaluation'
         file_name = f'cnn_validation_SubRCM_{feature_cm}_by_{model}_rcm.xlsx'
         sheet_name = f'sr_{selection_rate}'
         
@@ -371,15 +376,15 @@ def cnn_subnetworks_evaluation_circle_DM_RC(projection_params={"source": "auto",
                                             subnets_exrtact_basis_sub=range(1,6), subnets_exrtact_basis_ex=range(1,4),
                                             save=False):
     # distance matrix
-    _, dm = feature_engineering.compute_distance_matrix(dataset="seed", projection_params={"type": "3d_euclidean"}, visualize=True)
+    _, dm = feature_engineering.compute_distance_matrix(dataset="seed", projection_params=projection_params, visualize=True)
     dm = feature_engineering.normalize_matrix(dm)
     
     # parameters for construction of FM and RCM
-    param = read_params(model, model_fm, model_rcm, folder=param)
+    param = read_params(model, model_fm, model_rcm, folder=param, feature=feature_cm)
     
     # subnetwork extraction----start
     if subnetworks_extract == 'unify_index':
-        fcs_global_averaged = utils_feature_loading.read_fcs_global_average('seed', feature_cm, 'joint',
+        fcs_global_averaged = read_average_features('seed', feature_cm, 'joint',
                                                                             subnets_exrtact_basis_sub)
         alpha_global_averaged = fcs_global_averaged['alpha']
         beta_global_averaged = fcs_global_averaged['beta']
@@ -391,7 +396,7 @@ def cnn_subnetworks_evaluation_circle_DM_RC(projection_params={"source": "auto",
         
         channel_importances = {'gamma': strength_gamma, 'beta': strength_beta, 'alpha': strength_alpha}
     elif subnetworks_extract == 'separate_index':
-        fcs_global_averaged = utils_feature_loading.read_fcs_global_average('seed', feature_cm, 'joint',
+        fcs_global_averaged = read_average_features('seed', feature_cm, 'joint',
                                                                             subnets_exrtact_basis_sub)
         alpha_global_averaged = fcs_global_averaged['alpha']
         beta_global_averaged = fcs_global_averaged['beta']
@@ -418,10 +423,6 @@ def cnn_subnetworks_evaluation_circle_DM_RC(projection_params={"source": "auto",
                        }
     # subnetwork extraction----end
     
-    # labels
-    labels = utils_feature_loading.read_labels(dataset='seed', header=True)
-    y = torch.tensor(np.array(labels)).view(-1)
-    
     # data and evaluation circle
     all_results_list = []
     
@@ -431,7 +432,11 @@ def cnn_subnetworks_evaluation_circle_DM_RC(projection_params={"source": "auto",
             print(f"Evaluating {subject_id}...")
             
             # CM/H5
-            features = utils_feature_loading.read_fcs('seed', subject_id, feature_cm)
+            features, metadata = utils_feature_loading.read_features(
+                'seed', subject_id, feature_cm, with_metadata=True
+            )
+            labels, groups = read_seed_window_labels(subject_id, features, metadata)
+            y = torch.as_tensor(labels, dtype=torch.long)
             alpha = features['alpha']
             beta = features['beta']
             gamma = features['gamma']
@@ -457,7 +462,7 @@ def cnn_subnetworks_evaluation_circle_DM_RC(projection_params={"source": "auto",
                                                             x_rebuilded, y, 
                                                             folds=5, seed=42, 
                                                             stratified=False, 
-                                                            stratified_shuffle=False)
+                                                            stratified_shuffle=False, groups=groups)
             
             # Flatten result and add identifier
             result_flat = {'Identifier': subject_id, **result_RCM}
@@ -478,7 +483,7 @@ def cnn_subnetworks_evaluation_circle_DM_RC(projection_params={"source": "auto",
     
     # Save
     if save:
-        folder_name = 'results_cnn_subnetwork_evaluation'
+        folder_name = Path(PathDefinition.ROOT["code"]) / "modeling_vce_residual" / 'results_cnn_subnetwork_evaluation'
         file_name = f'cnn_validation_SubRCM_{feature_cm}_by_{model_fm}_fm_{model_rcm}_rcm.xlsx'
         sheet_name = f'{model}_sr_{selection_rate}'
         
@@ -511,72 +516,10 @@ def cnn_subnetworks_eval_circle_rcm_intergrated(model_fm='basic', model_rcm='lin
     return results_fitting
 
 # %% read parameters/save
-def read_params(model='exponential', model_fm='basic', model_rcm='differ', folder='fitted_results(sub1_sub5_joint_band)', method='residual'):
-    if method == 'residual':
-        identifier = f'{model_fm.lower()}_fm_{model_rcm.lower()}_rcm'
-    elif method == 'competing':
-        identifier = f'{model_fm.lower()}'
-    
-    path_current = os.getcwd()
-    path_fitting_results = os.path.join(path_current, 'fitted_results', folder)
-    file_path = os.path.join(path_fitting_results, f'fitted_results({identifier}).xlsx')
-    
-    df = pd.read_excel(file_path).set_index('method')
-    df_dict = df.to_dict(orient='index')
-    
-    model = model.upper()
-    params = df_dict[model]
-    
-    return params
+def read_params(model='exponential', model_fm='basic', model_rcm='differ',
+                folder='fitted_results(sub1_sub5_joint_band)', method='residual', *, feature=None):
+    return read_subnetwork_params(model, model_fm, model_rcm, folder, method, feature)
 
-def save_to_xlsx_sheet(df, folder_name, file_name, sheet_name):
-    output_dir = os.path.join(os.getcwd(), folder_name)
-    os.makedirs(output_dir, exist_ok=True)
-    file_path = os.path.join(output_dir, file_name)
-
-    # if file exsist
-    if os.path.exists(file_path):
-        try:
-            # try to read sheet
-            existing_df = pd.read_excel(file_path, sheet_name=sheet_name)
-        except ValueError:
-            # if sheet not exsist then create empty DataFrame
-            existing_df = pd.DataFrame()
-
-        # concat by column
-        df = pd.concat([existing_df, df], ignore_index=True)
-
-        # continuation + replace
-        with pd.ExcelWriter(file_path, engine='openpyxl', mode='a', if_sheet_exists='replace') as writer:
-            df.to_excel(writer, index=False, sheet_name=sheet_name)
-    else:
-        # if file not exsist then create
-        with pd.ExcelWriter(file_path, engine='openpyxl', mode='w') as writer:
-            df.to_excel(writer, index=False, sheet_name=sheet_name)
-    
-def save_to_xlsx_fitting(results, subject_range, experiment_range, folder_name, file_name, sheet_name):
-    # calculate average
-    result_keys = results[0].keys()
-    avg_results = {key: np.mean([res[key] for res in results]) for key in result_keys}
-    
-    # save to xlsx
-    # 准备结果数据
-    df_results = pd.DataFrame(results)
-    df_results.insert(0, "Subject-Experiment", [f'sub{i}ex{j}' for i in subject_range for j in experiment_range])
-    df_results.loc["Average"] = ["Average"] + list(avg_results.values())
-    
-    # 构造保存路径
-    path_save = os.path.join(os.getcwd(), folder_name, file_name)
-    
-    # 判断文件是否存在
-    if os.path.exists(path_save):
-        # 追加模式，保留已有 sheet，添加新 sheet
-        with pd.ExcelWriter(path_save, engine='openpyxl', mode='a', if_sheet_exists='replace') as writer:
-            df_results.to_excel(writer, sheet_name=sheet_name, index=False)
-    else:
-        # 新建文件
-        with pd.ExcelWriter(path_save, engine='openpyxl') as writer:
-            df_results.to_excel(writer, sheet_name=sheet_name, index=False)
 
 # %% Execute
 if __name__ == '__main__':

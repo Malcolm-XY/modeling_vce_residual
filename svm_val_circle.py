@@ -4,9 +4,14 @@ Created on Mon Feb 24 18:32:18 2025
 
 @author: 18307
 """
-import os
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
+
+from utils.utils_validation import PathDefinition
+from utils.utils_fitted_params import read_subnetwork_params
+from utils.tool_read_params_save_xlsx import save_to_xlsx_fitting
 
 from sklearn.svm import SVC
 from sklearn.neighbors import KNeighborsClassifier
@@ -111,7 +116,7 @@ def example_usage():
     
     # Save Results to Excel
     results = pd.DataFrame([svm_results, knn_results], index=['SVM', 'KNN'])
-    output_path = os.path.join(os.getcwd(), 'Results', 'svm_knn_comparison.xlsx')
+    output_path = Path(PathDefinition.ROOT["code"]) / "modeling_vce_residual" / "Results" / "svm_knn_comparison.xlsx"
     results.to_excel(output_path, index=True, sheet_name='Comparison Results')
 
 # %% evaluations
@@ -120,11 +125,11 @@ def svm_eval_circle_original_fn(selection_rate=1, feature_cm='pcc',
                                 subnetworks_extract='read', subnetworks_exrtact_basis=range(1,6),
                                 save=False):
     # labels
-    labels = utils_feature_loading.read_labels(dataset='seed', header=True)
+    labels = read_seed_labels()
     labels = np.reshape(labels, -1)
     
     # features
-    fcs_global_averaged = utils_feature_loading.read_fcs_global_average('seed', feature_cm, sub_range=subnetworks_exrtact_basis)
+    fcs_global_averaged = read_average_features('seed', feature_cm, sub_range=subnetworks_exrtact_basis)
     alpha_global_averaged = fcs_global_averaged['alpha']
     beta_global_averaged = fcs_global_averaged['beta']
     gamma_global_averaged = fcs_global_averaged['gamma']
@@ -157,7 +162,7 @@ def svm_eval_circle_original_fn(selection_rate=1, feature_cm='pcc',
             print(f"Evaluating {subject_id}...")
             
             # CM/H5
-            features = utils_feature_loading.read_fcs('seed', subject_id, feature_cm)
+            features = utils_feature_loading.read_features('seed', subject_id, feature_cm)
             alpha = features['alpha']
             beta = features['beta']
             gamma = features['gamma']
@@ -192,9 +197,10 @@ def svm_eval_circle_original_fn(selection_rate=1, feature_cm='pcc',
     
     return all_results_list, avg_results
 
-import feature_engineering
+from utils_dmrc import feature_workflow as feature_engineering
 from utils import utils_feature_loading
-from connectivity_matrix_rebuilding import cm_rebuilding_competing
+from utils_dmrc.feature_workflow import read_average_features, read_seed_labels
+from utils_dmrc.optimization_dmrc import cm_rebuilding_competing
 def svm_eval_circle_GSLF(projection_params={"source": "auto", "type": "3d_euclidean"}, 
                          feature_cm='pcc', 
                          model='Generalized_Surface_Laplacian', model_config='basic', 
@@ -210,18 +216,18 @@ def svm_eval_circle_GSLF(projection_params={"source": "auto", "type": "3d_euclid
     param = read_params(model, model_config, folder=param, method='competing')
     
     # labels
-    labels = utils_feature_loading.read_labels(dataset='seed', header=True)
+    labels = read_seed_labels()
     labels = np.reshape(labels, -1)
     
     # features
-    fcs_global_averaged = utils_feature_loading.read_fcs_global_average('seed', feature_cm, sub_range=subnetworks_exrtact_basis)
+    fcs_global_averaged = read_average_features('seed', feature_cm, sub_range=subnetworks_exrtact_basis)
     alpha_global_averaged = fcs_global_averaged['alpha']
     beta_global_averaged = fcs_global_averaged['beta']
     gamma_global_averaged = fcs_global_averaged['gamma']
     
-    alpha_global_averaged_rebuilded = cm_rebuilding_competing(alpha_global_averaged, dm, param, kernel_normalization)
-    beta_global_averaged_rebuilded = cm_rebuilding_competing(beta_global_averaged, dm, param, kernel_normalization)
-    gamma_global_averaged_rebuilded = cm_rebuilding_competing(gamma_global_averaged, dm, param, kernel_normalization)
+    alpha_global_averaged_rebuilded = cm_rebuilding_competing(alpha_global_averaged, dm, param, method=model.lower(), model_fm=model_config, fm_normalization=kernel_normalization)
+    beta_global_averaged_rebuilded = cm_rebuilding_competing(beta_global_averaged, dm, param, method=model.lower(), model_fm=model_config, fm_normalization=kernel_normalization)
+    gamma_global_averaged_rebuilded = cm_rebuilding_competing(gamma_global_averaged, dm, param, method=model.lower(), model_fm=model_config, fm_normalization=kernel_normalization)
     
     strength_alpha = np.sum(np.abs(alpha_global_averaged_rebuilded), axis=1)
     strength_beta = np.sum(np.abs(beta_global_averaged_rebuilded), axis=1)
@@ -251,15 +257,15 @@ def svm_eval_circle_GSLF(projection_params={"source": "auto", "type": "3d_euclid
             print(f"Evaluating {subject_id}...")
             
             # CM/H5
-            features = utils_feature_loading.read_fcs('seed', subject_id, feature_cm)
+            features = utils_feature_loading.read_features('seed', subject_id, feature_cm)
             alpha = features['alpha']
             beta = features['beta']
             gamma = features['gamma']
             
             # RCM
-            alpha_rebuilded = cm_rebuilding_competing(alpha, dm, param, kernel_normalization)
-            beta_rebuilded = cm_rebuilding_competing(beta, dm, param, kernel_normalization)
-            gamma_rebuilded = cm_rebuilding_competing(gamma, dm, param, kernel_normalization)
+            alpha_rebuilded = cm_rebuilding_competing(alpha, dm, param, method=model.lower(), model_fm=model_config, fm_normalization=kernel_normalization)
+            beta_rebuilded = cm_rebuilding_competing(beta, dm, param, method=model.lower(), model_fm=model_config, fm_normalization=kernel_normalization)
+            gamma_rebuilded = cm_rebuilding_competing(gamma, dm, param, method=model.lower(), model_fm=model_config, fm_normalization=kernel_normalization)
             
             # Selected CM           
             alpha_selected = alpha_rebuilded[:,channel_selects['alpha'],:][:,:,channel_selects['alpha']]
@@ -301,21 +307,21 @@ def svm_eval_circle_dmrc(projection_params={"source": "auto", "type": "3d_euclid
                          subnetworks_exrtact_basis=range(1,6),
                          save=False):
     # distance matrix
-    _, dm = feature_engineering.compute_distance_matrix(dataset="seed", projection_params={"type": "3d_euclidean"}, visualize=True)
+    _, dm = feature_engineering.compute_distance_matrix(dataset="seed", projection_params=projection_params, visualize=True)
     dm = feature_engineering.normalize_matrix(dm)
     
     # parameters for construction of FM and RCM
-    param = read_params(model, model_fm, model_rcm, folder=param)
+    param = read_params(model, model_fm, model_rcm, folder=param, feature=feature_cm)
     
     # global param_
     # param_ = param.copy()
     
     # labels
-    labels = utils_feature_loading.read_labels(dataset='seed', header=True)
+    labels = read_seed_labels()
     labels = np.reshape(labels, -1)
     
     # features
-    fcs_global_averaged = utils_feature_loading.read_fcs_global_average('seed', feature_cm, sub_range=subnetworks_exrtact_basis)
+    fcs_global_averaged = read_average_features('seed', feature_cm, sub_range=subnetworks_exrtact_basis)
     alpha_global_averaged = fcs_global_averaged['alpha']
     beta_global_averaged = fcs_global_averaged['beta']
     gamma_global_averaged = fcs_global_averaged['gamma']
@@ -352,7 +358,7 @@ def svm_eval_circle_dmrc(projection_params={"source": "auto", "type": "3d_euclid
             print(f"Evaluating {subject_id}...")
             
             # CM/H5
-            features = utils_feature_loading.read_fcs('seed', subject_id, feature_cm)
+            features = utils_feature_loading.read_features('seed', subject_id, feature_cm)
             alpha = features['alpha']
             beta = features['beta']
             gamma = features['gamma']
@@ -384,11 +390,12 @@ def svm_eval_circle_dmrc(projection_params={"source": "auto", "type": "3d_euclid
     print(f'Average SVM Results: {avg_results}')
     
     # save to xlsx
-    identifier = f'{model}_{model_fm}_{model_rcm}'
-    save_to_xlsx(all_results_list, subject_range, experiment_range,
-                         folder_name='results_svm_channel_selection_evaluation',
-                         file_name=f'svm_validation_{feature_cm}_by_{identifier}.xlsx',
-                         sheet_name=f'{model}_sr_{selection_rate}')
+    if save:
+        identifier = f'{model}_{model_fm}_{model_rcm}'
+        save_to_xlsx(all_results_list, subject_range, experiment_range,
+                     folder_name='results_svm_channel_selection_evaluation',
+                     file_name=f'svm_validation_{feature_cm}_by_{identifier}.xlsx',
+                     sheet_name=f'{model}_sr_{selection_rate}')
             
     return all_results_list, avg_results
 
@@ -403,7 +410,7 @@ def svm_eval_circle_cw_fitting_intergrated(model_fm, model_rcm, selection_rate, 
                                                                     model=model[trail], model_fm=model_fm, model_rcm=model_rcm,
                                                                     param='fitted_results(sub1_sub5_joint_band)', 
                                                                     subject_range=range(6,16), experiment_range=range(1,4), 
-                                                                    subnetworks_extract='separate_index', selection_rate=rate,
+                                                                    subnetworks_extract='separate_index', selection_rate=selection_rate,
                                                                     subnetworks_exrtact_basis=range(1,6),
                                                                     save=save)
         
@@ -416,47 +423,13 @@ def svm_eval_circle_cw_fitting_intergrated(model_fm, model_rcm, selection_rate, 
     return avgs_results_fitting, avgs_results_fitting_df
 
 # %% save
-def read_params(model='exponential', model_fm='basic', model_rcm='differ', folder='fitted_results(sub1_sub5_joint_band)', method='residual'):
-    if method == 'residual':
-        identifier = f'{model_fm.lower()}_fm_{model_rcm.lower()}_rcm'
-    elif method == 'competing':
-        identifier = f'{model_fm.lower()}'
-    
-    path_current = os.getcwd()
-    path_fitting_results = os.path.join(path_current, 'fitted_results', folder)
-    file_path = os.path.join(path_fitting_results, f'fitted_results({identifier}).xlsx')
-    
-    df = pd.read_excel(file_path).set_index('method')
-    df_dict = df.to_dict(orient='index')
-    
-    model = model.upper()
-    params = df_dict[model]
-    
-    return params
+def read_params(model='exponential', model_fm='basic', model_rcm='differ',
+                folder='fitted_results(sub1_sub5_joint_band)', method='residual', *, feature=None):
+    return read_subnetwork_params(model, model_fm, model_rcm, folder, method, feature)
 
 def save_to_xlsx(results, subject_range, experiment_range, folder_name, file_name, sheet_name):
-    # calculate average
-    result_keys = results[0].keys()
-    avg_results = {key: np.mean([res[key] for res in results]) for key in result_keys}
-    
-    # save to xlsx
-    # 准备结果数据
-    df_results = pd.DataFrame(results)
-    df_results.insert(0, "Subject-Experiment", [f'sub{i}ex{j}' for i in subject_range for j in experiment_range])
-    df_results.loc["Average"] = ["Average"] + list(avg_results.values())
-    
-    # 构造保存路径
-    path_save = os.path.join(os.getcwd(), folder_name, file_name)
-    
-    # 判断文件是否存在
-    if os.path.exists(path_save):
-        # 追加模式，保留已有 sheet，添加新 sheet
-        with pd.ExcelWriter(path_save, engine='openpyxl', mode='a', if_sheet_exists='replace') as writer:
-            df_results.to_excel(writer, sheet_name=sheet_name, index=False)
-    else:
-        # 新建文件
-        with pd.ExcelWriter(path_save, engine='openpyxl') as writer:
-            df_results.to_excel(writer, sheet_name=sheet_name, index=False)
+    output_dir = Path(PathDefinition.ROOT["code"]) / "modeling_vce_residual" / folder_name
+    save_to_xlsx_fitting(results, subject_range, experiment_range, output_dir, file_name, sheet_name)
 
 # %%
 if __name__ == '__main__':

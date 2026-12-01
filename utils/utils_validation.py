@@ -64,6 +64,8 @@ class Validation:
     DATASET_INFO = {
         "yi2014": {
             "name": "Yi 2014",
+            "subject_count": 10,
+            "session_count": 1,
             "trial_seconds": 8,
             "window_interval": (3, 7),
             "classes": {
@@ -83,6 +85,8 @@ class Validation:
         },
         "dreamer": {
             "name": "DREAMER",
+            "subject_count": 23,
+            "session_count": 1,
             "sfreq": 128,
             "preprocessed": True,
             "source_unit": "uV",
@@ -96,6 +100,15 @@ class Validation:
         },
         "deap": {
             "name": "DEAP",
+            "subject_count": 32,
+            "session_count": 1,
+            # Existing FIF exports retained MAT row order but assigned Twente names.
+            "legacy_fif_channel_names": (
+                "Fp1", "AF3", "F7", "F3", "FC1", "FC5", "T7", "C3",
+                "CP1", "CP5", "P7", "P3", "Pz", "PO3", "O1", "Oz",
+                "O2", "PO4", "P4", "P8", "CP6", "CP2", "C4", "T8",
+                "FC6", "FC2", "F4", "F8", "AF4", "Fp2", "Fz", "Cz",
+            ),
             "sfreq": 128,
             "preprocessed": True,
             "source_unit": "uV",
@@ -109,6 +122,8 @@ class Validation:
         },
         "seed": {
             "name": "SEED",
+            "subject_count": 15,
+            "session_count": 3,
             "sfreq": 200,
             "preprocessed": True,
             "source_unit": "uV",

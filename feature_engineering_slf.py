@@ -4,186 +4,214 @@ Created on Wed Dec 17 13:32:51 2025
 
 @author: 18307
 """
+import time
+from itertools import product
+from numbers import Integral
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
 import h5py
+import mne
 import numpy as np
 import pandas as pd
+from scipy import signal
 
-import mne
-import time
-
-# %% Filtering Raw EEG
-from pathlib import Path
-
-from utils import utils_basic_reading, utils_eeg_loading
+import feature_engineering
+from utils import utils_basic_reading, utils_eeg_loading, utils_visualization
+from utils.utils_preprocessing import DefinationEEGBands
 from utils.utils_validation import PathDefinition, Validation
+
+
+_FILTERS = {
+    "surface_laplacian_filtering": ("Filtered_SLFed_EEG", "functional_connectivity_csd"),
+    "spatio_spectral_decomposition": ("Filtered_SSDed_EEG", "functional_connectivity_ssd"),
+    "none": ("Filtered_EEG", None),
+}
+_FILTER_ALIASES = {
+    "slf": "surface_laplacian_filtering",
+    "ssd": "spatio_spectral_decomposition",
+    "no": "none",
+    "false": "none",
+    "0": "none",
+}
+
+
+def _filter_method(method):
+    method = "none" if method is None else method.lower()
+    return Validation._validate(_FILTER_ALIASES.get(method, method), _FILTERS, "filter method")
+
+
+def _frequency_bands(dataset):
+    if dataset == "seed":
+        # Preserve the frequency range used by existing SEED SLF/SSD outputs.
+        return DefinationEEGBands.retrieve("classical")
+    return DefinationEEGBands.retrieve_by_dataset(dataset)
+
+
+def _requested_bands(dataset, band):
+    band = Validation.validate_bands(band)
+    available = _frequency_bands(dataset)
+    if band == "joint":
+        return tuple(name for name in ("alpha", "beta", "gamma", "delta", "theta") if name in available)
+    if band not in available:
+        raise ValueError(f"{dataset} does not define the {band} band.")
+    return (band,)
+
+
+def _recordings(dataset, subjects, experiments):
+    max_session = Validation.DATASET_INFO[dataset]["session_count"]
+    subjects = tuple(subjects)
+    experiments = (1,) if experiments is None else tuple(experiments)
+    if not subjects or not experiments:
+        raise ValueError("Select at least one subject and one session.")
+    if any(not isinstance(subject, Integral) or subject < 1 for subject in subjects):
+        raise ValueError("Subject indices must be positive integers.")
+    if any(not isinstance(session, Integral) or not 1 <= session <= max_session for session in experiments):
+        raise ValueError(f"{dataset} sessions must be between 1 and {max_session}.")
+    return [f"sub{subject}ex{session}" for subject, session in product(subjects, experiments)]
+
+
+def _recording_identifier(dataset, identifier):
+    identifier = identifier.lower()
+    if dataset == "dreamer" and identifier.startswith("sub") and identifier[3:].isdigit():
+        identifier += "ex1"
+    elif dataset == "deap" and identifier.startswith("s") and identifier[1:].isdigit():
+        identifier = f"sub{int(identifier[1:])}ex1"
+    return Validation.validate_identifier(identifier)
+
+
+def _recording_aliases(dataset, identifier):
+    yield identifier
+    if dataset == "dreamer" and identifier.endswith("ex1"):
+        yield identifier[:-3]
+
+
 def filter_eeg_and_save_circle(dataset, subject_range, experiment_range=None,
-                               verbose=True, save=False, apply_filter='surface_laplacian_filtering', kwargs=None):
-    # Normalize parameters
-    apply_filter = apply_filter.lower()
-    dataset = dataset.upper()
-
-    valid_dataset = ['SEED', 'DREAMER']
-    if dataset not in valid_dataset:
-        raise ValueError(f"{dataset} is not a valid dataset. Valid datasets are: {valid_dataset}")
-
-    if dataset == 'SEED' and subject_range is not None and experiment_range is not None:
-        for subject in subject_range:
-            for experiment in experiment_range:
-                identifier = f'sub{subject}ex{experiment}'
-                print(f"Processing: {identifier}.")
-                filtered_eeg = filter_eeg_seed(identifier, save=save, verbose=verbose, apply_filter=apply_filter, kwargs=kwargs)
-    else:
-        raise ValueError("Error of unexpected subject or experiment range designation.")
-    
-    return filtered_eeg
-    
-def filter_eeg_seed(identifier, freq=200, save=False, verbose=True, apply_filter='Surface_Laplacian_Filtering', kwargs=None):
-    """
-    Load, filter, and optionally save SEED dataset EEG data into frequency bands.
-
-    Parameters:
-    identifier (str): Identifier for the subject/session.
-    freq (int): SEED: 200 Hz. DREAMER: 128 Hz.
-    verbose (bool): If True, prints progress messages. Default is True.
-    save (bool): If True, saves the filtered EEG data to disk. Default is False.
-
-    Returns:
-    dict:
-        A dictionary where keys are frequency band names and values are the filtered MNE Raw objects.
-
-    Raises:
-    FileNotFoundError: If the SEED data file cannot be found.
-    """
-    # Load raw EEG data using the provided utility function
-    eeg, _, _ = utils_eeg_loading.read_eeg_raw_dataset_and_parse('seed', identifier)
-    
-    # Construct the output folder path for filtered data
-    apply_filter = apply_filter.lower()
-    if apply_filter == 'surface_laplacian_filtering':
-        base_path = Path(PathDefinition.DATASET_ROOT["seed"]) / "Filtered_SLFed_EEG"
-    elif apply_filter == 'spatio_spectral_decomposition':
-        base_path = Path(PathDefinition.DATASET_ROOT["seed"]) / "Filtered_SSDed_EEG"
-    
-    # Filter the EEG data into different frequency bands
-    filtered_eeg_dict = filter_eeg(eeg, freq=freq, verbose=verbose, apply_filter=apply_filter, kwargs=kwargs)
-    
-    # Save filtered EEG data if requested
-    if save:
-        base_path.mkdir(parents=True, exist_ok=True)
-        for band, filtered_eeg in filtered_eeg_dict.items():
-            path_file = os.path.join(base_path, f"{identifier}_{band}_eeg.fif")
-            filtered_eeg.save(path_file, overwrite=True)
-            if verbose:
-                print(f"Saved {band} band filtered EEG to {path_file}")
-    
-    return filtered_eeg_dict
-
-def filter_eeg(eeg, freq=200, verbose=False, apply_filter='surface_laplacian_filtering', kwargs=None):
-    """
-    先（可选）做 SLF / SSD（二选一），再用 MNE 分段滤波到 Delta/Theta/Alpha/Beta/Gamma。
-
-    Parameters
-    ----------
-    eeg : np.ndarray
-        (n_channels, n_samples)
-    freq : float
-        Sampling rate (Hz)
-    apply_filter : str
-        'slf' | 'ssd' | None/'none'
-    kwargs : dict | None
-        - if 'slf': kwargs -> surface_laplacian_filtering(...)
-        - if 'ssd': kwargs -> ssd_filtering(...), but f_sig will be overridden per band
-
-    Returns
-    -------
-    dict[str, mne.io.Raw]
-        band name -> MNE Raw object (bandpassed)
-    """
-    apply_filter = apply_filter.lower()
-    eeg = np.asarray(eeg, dtype=float)
-    if eeg.ndim != 2:
-        raise ValueError(f"eeg must be (n_channels, n_samples), got {eeg.shape}")
-
-    kwargs = kwargs or {}
-
-    freq_bands = {
-        "Delta": (0.5, 4),
-        "Theta": (4, 8),
-        "Alpha": (8, 13),
-        "Beta":  (13, 30),
-        "Gamma": (30, 50),
-    }
-
-    def _make_raw(X):
-        info = mne.create_info(
-            ch_names=[f"Ch{i}" for i in range(X.shape[0])],
-            sfreq=freq,
-            ch_types='eeg'
-        )
-        return mne.io.RawArray(X, info, verbose="ERROR")
-
-    def _mne_bandpass(raw, low, high):
-        return raw.copy().filter(
-            l_freq=low, h_freq=high,
-            method="fir", phase="zero-double",
-            verbose="ERROR"
-        )
-
-    apply_filter = (apply_filter or "none").lower()
-    band_filtered_eeg = {}
-
-    # ---------- Case 1: SLF on broadband, then bandpass ----------
-    if apply_filter == "surface_laplacian_filtering":
-        eeg_slf = surface_laplacian_filtering(
-            eeg_data=eeg,
-            sampling_rate=freq,  # 你说 SLF 内部不使用，但保留接口
-            **kwargs
-        )
+                               verbose=True, save=False, apply_filter='surface_laplacian_filtering',
+                               kwargs=None, *, source_stage="dataset"):
+    """Filter selected recordings and return the band objects for the last recording."""
+    dataset = Validation.validate_dataset(dataset)
+    for identifier in _recordings(dataset, subject_range, experiment_range):
         if verbose:
-            print("Applied SLF on broadband EEG (before bandpass).")
+            print(f"Processing: {identifier}.")
+        filtered_eeg = filter_eeg_recording(
+            dataset, identifier, save=save, verbose=verbose, apply_filter=apply_filter,
+            kwargs=kwargs, source_stage=source_stage,
+        )
+    return filtered_eeg
 
-        raw = _make_raw(eeg_slf)
-        for band, (low, high) in freq_bands.items():
-            band_filtered_eeg[band] = _mne_bandpass(raw, low, high)
+
+def filter_eeg_seed(identifier, freq=200, save=False, verbose=True,
+                    apply_filter='Surface_Laplacian_Filtering', kwargs=None):
+    """Filter one SEED recording using the original entry point."""
+    return filter_eeg_recording("seed", identifier, freq=freq, save=save, verbose=verbose,
+                                apply_filter=apply_filter, kwargs=kwargs)
+
+
+def filter_eeg_recording(dataset, identifier, *, freq=None, save=False, verbose=True,
+                         apply_filter="surface_laplacian_filtering", kwargs=None,
+                         source_stage="dataset"):
+    """Filter one recording using the dataset's channel order, bands and trial duration.
+
+    Read the original dataset or an existing eeg_converted/eeg_preprocessed FIF.
+    SLF coordinates default to the registered montage and can be supplied via kwargs["dist"].
+    """
+    dataset = Validation.validate_dataset(dataset)
+    identifier = _recording_identifier(dataset, identifier)
+    match = Validation.IDENTIFIER_PATTERN.fullmatch(identifier)
+    if match is None:
+        raise ValueError("Filtering requires a subject and session identifier such as sub1ex1.")
+    identifier, = _recordings(dataset, [int(match["subject"])], [int(match["experiment"])])
+    method = _filter_method(apply_filter)
+    config = Validation.DATASET_INFO[dataset]
+    sfreq = Validation.retrive_sampling_rate(dataset)
+    if source_stage == "dataset":
+        eeg, _, _ = utils_eeg_loading.read_eeg_raw_dataset_and_parse(dataset, identifier)
+        channel_names = None
+    elif source_stage in ("eeg_converted", "eeg_preprocessed"):
+        raw, _ = utils_eeg_loading.read_eeg_converted(dataset, identifier, source_stage)
+        eeg = raw.get_data()
+        channel_names = raw.ch_names
+        if tuple(channel_names) == config.get("legacy_fif_channel_names"):
+            channel_names = None
+        sfreq = raw.info["sfreq"]
+        del raw
+    else:
+        raise ValueError(f"Unsupported EEG source stage: {source_stage}")
+
+    freq = sfreq if freq is None else freq
+    options = dict(kwargs or {})
+    montage_path = PathDefinition.ELECTRODE_DISTRIBUTION_FILE.get(dataset, {}).get(len(eeg))
+    if montage_path is not None and (channel_names is None or
+                                     method == "surface_laplacian_filtering" and options.get("dist") is None):
+        montage = utils_basic_reading.read_txt(montage_path, header=True)
+        if channel_names is None:
+            channel_names = montage["channel"].tolist()
+        if method == "surface_laplacian_filtering" and options.get("dist") is None:
+            montage = montage.set_index("channel")
+            if not montage.index.is_unique or not set(channel_names).issubset(montage.index):
+                raise ValueError(f"Electrode coordinates do not match {dataset} channels.")
+            options["dist"] = montage.loc[channel_names]
+
+    trial_seconds = config.get("trial_seconds", 0)
+    filtered = filter_eeg(
+        eeg, freq=freq, verbose=verbose, apply_filter=method, kwargs=options,
+        freq_bands=_frequency_bands(dataset), channel_names=channel_names,
+        trial_samples=int(trial_seconds * freq) or None,
+    )
+    if save:
+        folder = Path(PathDefinition.DATASET_ROOT[dataset]) / _FILTERS[method][0]
+        folder.mkdir(parents=True, exist_ok=True)
+        for band, raw in filtered.items():
+            path = folder / f"{identifier}_{band}_eeg.fif"
+            raw.save(path, fmt="double" if trial_seconds else "single", overwrite=True, verbose=verbose)
             if verbose:
-                print(f"{band} band filtered: {low}–{high} Hz")
+                print(f"Saved {path}")
+    return filtered
 
-        return band_filtered_eeg
 
-    # ---------- Case 2: SSD per-band, then bandpass ----------
-    if apply_filter == "spatio_spectral_decomposition":
-        # 复制一份 kwargs，避免污染外部
-        ssd_kwargs = dict(kwargs)
-        # f_sig 由每个 band 决定，这里强制移除用户传入的 f_sig，避免冲突/歧义
-        ssd_kwargs.pop("f_sig", None)
+def filter_eeg(eeg, freq=200, verbose=False, apply_filter='surface_laplacian_filtering', kwargs=None,
+               *, freq_bands=None, channel_names=None, trial_samples=None):
+    """Apply optional SLF or SSD and return a bandpass-filtered MNE Raw per band."""
+    method = _filter_method(apply_filter)
+    eeg = np.asarray(eeg, dtype=float)
+    if eeg.ndim != 2 or not eeg.size:
+        raise ValueError(f"eeg must be a nonempty (n_channels, n_samples) array, got {eeg.shape}")
+    if trial_samples is not None and (trial_samples <= 0 or eeg.shape[1] % trial_samples):
+        raise ValueError("EEG length must be a whole number of trials.")
+    options = dict(kwargs or {})
+    if freq_bands is None:
+        freq_bands = DefinationEEGBands.retrieve("classical")
+    if channel_names is None:
+        channel_names = [f"Ch{i}" for i in range(len(eeg))]
+    info = mne.create_info(channel_names, freq, ch_types="eeg")
 
-        for band, (low, high) in freq_bands.items():
-            eeg_ssd, *_ = ssd_filtering(
-                eeg_data=eeg,
-                sampling_rate=freq,
-                f_sig=(low, high),
-                **ssd_kwargs
+    if method == "surface_laplacian_filtering":
+        eeg = surface_laplacian_filtering(eeg, freq, **options)
+    options.pop("f_sig", None)
+
+    filtered = {}
+    for band, (low, high) in freq_bands.items():
+        if not 0 < low < high < freq / 2:
+            raise ValueError(f"Invalid {band} band ({low}, {high}) for sampling rate {freq}.")
+        data = eeg
+        if method == "spatio_spectral_decomposition":
+            data, *_ = ssd_filtering(eeg, freq, f_sig=(low, high), trial_samples=trial_samples,
+                                     **options)
+        if trial_samples is None:
+            raw = mne.io.RawArray(data, info, verbose=False).filter(
+                low, high, method="fir", phase="zero-double", verbose="ERROR"
             )
-            if verbose:
-                print(f"Applied SSD for {band} target band: {low}–{high} Hz")
+        else:
+            trials = data.reshape(len(data), -1, trial_samples)
+            trials = mne.filter.filter_data(trials, freq, low, high, method="fir",
+                                            phase="zero-double", verbose="ERROR")
+            raw = mne.io.RawArray(trials.reshape(data.shape), info, verbose=False)
+        filtered[band.capitalize()] = raw
+        if verbose:
+            print(f"{band.capitalize()} band filtered: {low}–{high} Hz")
+    return filtered
 
-            raw = _make_raw(eeg_ssd)
-            band_filtered_eeg[band] = _mne_bandpass(raw, low, high)
-            if verbose:
-                print(f"{band} band filtered (post-SSD): {low}–{high} Hz")
-
-        return band_filtered_eeg
-
-    # ---------- Case 3: no spatial filter, only bandpass ----------
-    if apply_filter in ("none", "no", "false", "0"):
-        raw = _make_raw(eeg)
-        for band, (low, high) in freq_bands.items():
-            band_filtered_eeg[band] = _mne_bandpass(raw, low, high)
-            if verbose:
-                print(f"{band} band filtered: {low}–{high} Hz")
-        return band_filtered_eeg
-
-    raise ValueError("apply_filter must be one of: 'slf', 'ssd', None/'none'")
 
 def surface_laplacian_filtering(eeg_data, sampling_rate, dist=None, m=4, _lambda=1e-4):
     """
@@ -199,44 +227,33 @@ def surface_laplacian_filtering(eeg_data, sampling_rate, dist=None, m=4, _lambda
         Spline order / smoothness parameter. Typical: 3~5 (often 4).
     _lambda : float
         Regularization parameter for numerical stability. Typical: 1e-5 ~ 1e-3.
-    dataset : str
-        Dataset name used by read_electrode_distribution().
+    dist : mapping or pandas.DataFrame
+        Cartesian x, y and z coordinates in EEG channel order.
 
     Returns
     -------
     eeg_data_filtered : np.ndarray
         Surface Laplacian (spatial second derivative) of EEG, shape (channels, time_samples).
     """
-    # ---- load electrode coordinates ----
-    x = np.asarray(dist['x'], dtype=float).ravel()
-    y = np.asarray(dist['y'], dtype=float).ravel()
-    z = np.asarray(dist['z'], dtype=float).ravel()
-    
-    r = np.sqrt(x**2 + y**2 + z**2)
-    x = x / r
-    y = y / r
-    z = z / r
-    
     eeg_data = np.asarray(eeg_data, dtype=float)
     if eeg_data.ndim != 2:
         raise ValueError(f"eeg_data must be 2D (channels, time_samples), got shape {eeg_data.shape}")
+    if dist is None:
+        raise ValueError("SLF requires electrode coordinates in dist.")
 
-    n_ch, n_t = eeg_data.shape
-    if len(x) != n_ch or len(y) != n_ch or len(z) != n_ch:
-        raise ValueError(
-            f"Coordinate length mismatch: EEG has {n_ch} channels, "
-            f"but coords are len(x)={len(x)}, len(y)={len(y)}, len(z)={len(z)}."
-        )
+    n_ch = eeg_data.shape[0]
+    axes = [np.asarray(dist[axis], dtype=float).ravel() for axis in ("x", "y", "z")]
+    if any(len(axis) != n_ch for axis in axes):
+        raise ValueError(f"SLF requires one electrode coordinate per EEG channel ({n_ch}).")
 
-    # ---- normalize to unit sphere (standard for spherical spline SLF) ----
-    r = np.sqrt(x * x + y * y + z * z)
-    if np.any(r == 0):
-        raise ValueError("Found a zero-length electrode coordinate vector; cannot normalize.")
-    x, y, z = x / r, y / r, z / r
+    coordinates = np.stack(axes, axis=1)
+    radii = np.linalg.norm(coordinates, axis=1)
+    if not np.isfinite(radii).all() or np.any(radii == 0):
+        raise ValueError("Electrode coordinates must have finite, nonzero lengths.")
+    U = coordinates / radii[:, None]
 
     # ---- compute cosine of inter-electrode angles: cos(gamma_ij) ----
     # cos(gamma_ij) = u_i · u_j for unit vectors u_i
-    U = np.stack([x, y, z], axis=1)  # (n_ch, 3)
     cosang = U @ U.T
     cosang = np.clip(cosang, -1.0, 1.0)
 
@@ -273,34 +290,27 @@ def surface_laplacian_filtering(eeg_data, sampling_rate, dist=None, m=4, _lambda
     # Regularization: add lambda*I to G
     G_reg = G + float(_lambda) * np.eye(n_ch, dtype=float)
 
-    # ---- enforce reference-free constraint via augmentation ----
-    # Solve for weights w and constant c:
-    # [G_reg  1][w] = [V]
-    # [1^T    0][c]   [0]
+    # Solve the reference-free system once for the channel transform.
+    # Applying it to the recording avoids a solve with one column per sample.
     ones = np.ones((n_ch, 1), dtype=float)
     K = np.block([
         [G_reg, ones],
         [ones.T, np.zeros((1, 1), dtype=float)]
     ])  # (n_ch+1, n_ch+1)
 
-    RHS = np.vstack([eeg_data, np.zeros((1, n_t), dtype=float)])  # (n_ch+1, n_t)
+    rhs = np.vstack([np.eye(n_ch), np.zeros((1, n_ch))])
 
     try:
-        sol = np.linalg.solve(K, RHS)  # (n_ch+1, n_t)
+        sol = np.linalg.solve(K, rhs)
     except np.linalg.LinAlgError:
         # fallback (more stable but slower)
-        sol = np.linalg.lstsq(K, RHS, rcond=None)[0]
+        sol = np.linalg.lstsq(K, rhs, rcond=None)[0]
 
-    w = sol[:n_ch, :]  # (n_ch, n_t)
+    return (H @ sol[:n_ch]) @ eeg_data
 
-    # Laplacian at electrodes: H @ w
-    eeg_data_filtered = H @ w  # (n_ch, n_t)
-
-    return eeg_data_filtered
-
-from scipy import signal
-def ssd_filtering(eeg_data, sampling_rate, 
-                  f_sig=(8.0, 12.0), gap=1.0, bw_noise=2.0, n_components=6, filt_order=4, cov_reg=1e-3,):
+def ssd_filtering(eeg_data, sampling_rate,
+                  f_sig=(8.0, 12.0), gap=1.0, bw_noise=2.0, n_components=6, filt_order=4,
+                  cov_reg=1e-3, *, trial_samples=None):
     """
     SSD (Spatio-Spectral Decomposition) for EEG data.
 
@@ -323,8 +333,13 @@ def ssd_filtering(eeg_data, sampling_rate,
     cov_reg : float
         Covariance regularization strength.
 
+    trial_samples : int or None
+        Filter each trial independently before estimating the covariance matrices.
+
     Returns
     -------
+    eeg_data_filtered : np.ndarray
+        Reconstructed signal in the original channel order.
     S : np.ndarray
         SSD components, shape (n_components, time_samples).
     W : np.ndarray
@@ -352,7 +367,8 @@ def ssd_filtering(eeg_data, sampling_rate,
             return None
         low, high = band
         b, a = signal.butter(order, [low, high], btype="bandpass", fs=fs)
-        return signal.filtfilt(b, a, X, axis=1)
+        data = X if trial_samples is None else X.reshape(X.shape[0], -1, trial_samples)
+        return signal.filtfilt(b, a, data, axis=-1).reshape(X.shape)
 
     def _covariance(X, reg=0.0):
         """
@@ -390,7 +406,7 @@ def ssd_filtering(eeg_data, sampling_rate,
     X = np.asarray(eeg_data, dtype=float)
     if X.ndim != 2:
         raise ValueError(f"eeg_data must be (channels, time), got {X.shape}")
-    C, T = X.shape
+    C = X.shape[0]
 
     f1, f2 = f_sig
     noise_left = (max(0.1, f1 - gap - bw_noise), max(0.1, f1 - gap))
@@ -448,79 +464,36 @@ def ssd_filtering(eeg_data, sampling_rate,
     return eeg_data_filtered, S, W, A, evals, meta
 
 # %% Functional Networks
-import os
-def read_eeg_filtered(dataset, identifier, freq_band='joint', object_type='pandas_dataframe', folder_name='Filtered_SLFed_EEG'):
-    """
-    Read filtered EEG data for the specified experiment and frequency band.
+def read_eeg_filtered(dataset, identifier, freq_band='joint', object_type='pandas_dataframe',
+                      folder_name='Filtered_SLFed_EEG'):
+    """Read one band or a dictionary of the dataset's bands from filtered FIF files."""
+    dataset = Validation.validate_dataset(dataset)
+    identifier = _recording_identifier(dataset, identifier)
+    bands = _requested_bands(dataset, freq_band)
+    object_type = Validation._validate(
+        object_type.lower(), ("pandas_dataframe", "numpy_array", "mne", "fif"), "object type"
+    )
+    folder = Path(PathDefinition.DATASET_ROOT[dataset]) / folder_name
 
-    Parameters:
-    dataset (str): Dataset name (e.g., 'SEED', 'DREAMER').
-    identifier (str): Identifier for the subject/session.
-    freq_band (str): Frequency band to load ("alpha", "beta", "gamma", "delta", "theta", or "joint").
-                     Default is "joint", which loads all bands.
-    object_type (str): Desired output format: 'pandas_dataframe', 'numpy_array', or 'mne'.
+    def load_band(band):
+        candidates = [folder / f"{name}_{spelling}_eeg.fif"
+                      for name in _recording_aliases(dataset, identifier)
+                      for spelling in (band, band.capitalize())]
+        path = next((path for path in candidates if path.is_file()), candidates[0])
+        raw = utils_basic_reading.read_fif(path)
+        if object_type == "pandas_dataframe":
+            return pd.DataFrame(raw.get_data(), index=raw.ch_names)
+        if object_type == "numpy_array":
+            return raw.get_data()
+        return raw
 
-    Returns:
-    mne.io.Raw | dict | pandas.DataFrame | numpy.ndarray:
-        - If 'mne', returns the MNE Raw object (or a dictionary of them for 'joint').
-        - If 'pandas_dataframe', returns a DataFrame with EEG data.
-        - If 'numpy_array', returns a NumPy array with EEG data.
+    if freq_band.lower() == "joint":
+        return {band: load_band(band) for band in bands}
+    return load_band(bands[0])
 
-    Raises:
-    ValueError: If the specified frequency band is not valid.
-    FileNotFoundError: If the expected file does not exist.
-    """
-    # Valid options
-    valid_datasets = ['SEED', 'DREAMER']
-    valid_bands = ['alpha', 'beta', 'gamma', 'delta', 'theta', 'joint']
-    valid_object_types = ['pandas_dataframe', 'numpy_array', 'mne', 'fif']
-    
-    # Normalize inputs
-    dataset = dataset.upper()
-    identifier = identifier.lower()
-    freq_band = freq_band.lower()
-    object_type = object_type.lower()
-    
-    # Validate inputs
-    if dataset not in valid_datasets:
-        raise ValueError(f"Invalid dataset: {dataset}. Choose from {', '.join(valid_datasets)}.")
-    
-    if freq_band not in valid_bands:
-        raise ValueError(f"Invalid frequency band: {freq_band}. Choose from {', '.join(valid_bands)}.")
-    
-    if object_type not in valid_object_types:
-        raise ValueError(f"Invalid object type: {object_type}. Choose from {', '.join(valid_object_types)}.")
-    
-    # Construct base path
-    base_path = Path(PathDefinition.DATASET_ROOT[Validation.validate_dataset(dataset)]) / folder_name
-    
-    # Function to process a single frequency band
-    def process_band(band):
-        file_path = base_path / f'{identifier}_{band}_eeg.fif'
-        if not file_path.is_file():
-            file_path = base_path / f'{identifier}_{band.capitalize()}_eeg.fif'
-        try:
-            raw_data = utils_basic_reading.read_fif(file_path)
-        except FileNotFoundError:
-            raise FileNotFoundError(f"File not found: {file_path}. Check the path and file existence.")
-            
-        if object_type == 'pandas_dataframe':
-            return pd.DataFrame(raw_data.get_data(), index=raw_data.ch_names)
-        elif object_type == 'numpy_array':
-            return raw_data.get_data()
-        else:  # Default to MNE Raw object / .fif object
-            return raw_data
-    
-    # Handle joint vs. single band request
-    if freq_band == 'joint':
-        result = {}
-        for band in ['alpha', 'beta', 'gamma', 'delta', 'theta']:
-            result[band] = process_band(band)
-        return result
-    else:
-        return process_band(freq_band)
 
 _FILTERED_FEATURE_TYPES = {
+    "functional_connectivity": "functional_connectivity",
     "functional connectivity_slf": "functional_connectivity_csd",
     "functional_connectivity_slfed": "functional_connectivity_csd",
     "functional_connectivity_ssded": "functional_connectivity_ssd",
@@ -534,297 +507,272 @@ def _filtered_feature_directory(dataset, feature, folder_name, file_type=".h5"):
     feature = Validation.validate_feature(feature)
     if file_type not in (".h5", ".mat"):
         raise ValueError(f"Unsupported feature file type: {file_type}")
-    stage = _FILTERED_FEATURE_TYPES[folder_name.lower()]
-    return Path(PathDefinition.DATASET_ROOT[dataset]) / stage / f"{feature}_{file_type[1:]}"
+    stage = Validation._validate(folder_name.lower(), _FILTERED_FEATURE_TYPES, "feature folder")
+    return Path(PathDefinition.DATASET_ROOT[dataset]) / _FILTERED_FEATURE_TYPES[stage] / f"{feature}_{file_type[1:]}"
 
 
-def read_fcs(dataset, identifier, feature, band='joint', file_type='.h5', folder_name='functional connectivity_slf'):
+def read_fcs(dataset, identifier, feature, band='joint', file_type='.h5',
+             folder_name='functional connectivity_slf', *, with_metadata=False):
+    """Read filtered connectivity and, for HDF5, optionally its recording metadata."""
+    dataset = Validation.validate_dataset(dataset)
     folder = _filtered_feature_directory(dataset, feature, folder_name, file_type)
-    path = folder / f"{Validation.validate_identifier(identifier)}{file_type}"
+    identifier = _recording_identifier(dataset, identifier)
+    paths = [folder / f"{name}{file_type}" for name in _recording_aliases(dataset, identifier)]
+    path = next((path for path in paths if path.is_file()), paths[0])
     band = Validation.validate_bands(band)
-    if file_type == ".h5" and band != "joint":
+    if file_type == ".h5":
         with h5py.File(path, "r") as file:
-            return file[band][()] if band in file else {}
+            if band == "joint":
+                data = {name: file[name][()] for name in file}
+            else:
+                data = file[band][()] if band in file else {}
+            return (data, dict(file.attrs)) if with_metadata else data
+    if with_metadata:
+        raise ValueError("Reading connectivity metadata requires an HDF5 file.")
     data = utils_basic_reading.load_file(path)
     return data if band == "joint" else data.get(band, {})
 
 
-def read_fcs_global_average(dataset, feature, band='joint', sub_range=range(1, 16), folder_name='functional connectivity_slf'):
-    if not sub_range or sub_range.step != 1:
-        raise ValueError("Averages require a nonempty contiguous subject range.")
-    session = 3 if Validation.validate_dataset(dataset) == "seed" else 1
+def _average_identifier(dataset, subjects, experiments):
+    for values in (subjects, experiments):
+        if not values or tuple(range(values[0], values[-1] + 1)) != values:
+            raise ValueError("Average filenames require contiguous ascending subject and session ranges.")
+    records = _recordings(dataset, subjects, experiments)
+    return f"avg_{records[0]}_{records[-1]}"
+
+
+def read_fcs_global_average(dataset, feature, band='joint', sub_range=None,
+                            folder_name='functional connectivity_slf', *, experiment_range=None):
+    """Read an average for the selected range, defaulting to all registered recordings."""
+    dataset = Validation.validate_dataset(dataset)
+    config = Validation.DATASET_INFO[dataset]
+    subjects = tuple(range(1, config["subject_count"] + 1) if sub_range is None else sub_range)
+    sessions = tuple(range(1, config["session_count"] + 1) if experiment_range is None else experiment_range)
+    identifier = _average_identifier(dataset, subjects, sessions)
     folder = _filtered_feature_directory(dataset, feature, folder_name)
-    path = folder / f"avg_sub{sub_range.start}ex1_sub{sub_range[-1]}ex{session}.h5"
-    if not path.is_file() and sub_range.start == 1:
-        path = folder / f"global_averaged_{sub_range[-1]}_15.h5"
-        if not path.is_file() and path.with_stem(path.stem + "_").is_file():
-            path = path.with_stem(path.stem + "_")
-    data = utils_basic_reading.read_hdf5(path)
+    path = folder / f"{identifier}.h5"
+
+    if (not path.is_file() and dataset == "seed" and subjects[0] == 1
+            and sessions == tuple(range(1, config["session_count"] + 1))):
+        last = subjects[-1]
+        for name in (f"global_averaged_{last}_15.h5", f"global_averaged_{last}_15_.h5"):
+            if (folder / name).is_file():
+                path = folder / name
+                break
+
     band = Validation.validate_bands(band)
+    data = utils_basic_reading.read_hdf5(path)
     return data if band == "joint" else data.get(band, {})
 
 
-def save_results(dataset, feature, identifier, data, folder_name='functional connectivity_slf'):
+def save_results(dataset, feature, identifier, data, folder_name='functional connectivity_slf',
+                 *, metadata=None):
     folder = _filtered_feature_directory(dataset, feature, folder_name)
     folder.mkdir(parents=True, exist_ok=True)
     bands = data if isinstance(data, dict) else {"connectivity": data}
-    with h5py.File(folder / f"{identifier}.h5", "w") as file:
-        for band, matrix in bands.items():
-            file.create_dataset(band, data=matrix, compression="gzip")
+    output = folder / f"{identifier}.h5"
+    with TemporaryDirectory(dir=folder) as staging:
+        temporary = Path(staging) / output.name
+        with h5py.File(temporary, "w") as file:
+            for band, matrix in bands.items():
+                file.create_dataset(band, data=matrix, compression="gzip")
+            if metadata:
+                file.attrs.update(metadata)
+        # Windows scanners can briefly hold the HDF5 file after it closes.
+        for delay in (0.125, 0.25, 0.5, 1, 2, 4, None):
+            try:
+                temporary.replace(output)
+                break
+            except PermissionError as error:
+                if delay is None or getattr(error, "winerror", None) not in (32, 33):
+                    raise
+                time.sleep(delay)
 
 
-from feature_engineering import compute_pcc_matrices as compute_corr_matrices, compute_plv_matrices
+def _connectivity_folders(method):
+    eeg_folder, feature_folder = _FILTERS[_filter_method(method)]
+    if feature_folder is None:
+        raise ValueError("Filtered connectivity requires SLF or SSD.")
+    return eeg_folder, feature_folder
+
+
+# Keep the original calculator aliases available to callers.
+compute_corr_matrices = feature_engineering.compute_pcc_matrices
+compute_plv_matrices = feature_engineering.compute_plv_matrices
+
+
 def fc_matrices_circle_vc_filtered(dataset, subject_range=range(1, 2), experiment_range=range(1, 2),
-                                   feature='pcc', band='joint', method='surface_laplacian_filtering', save=False, verbose=True):
-    """
-    Computes functional connectivity matrices for EEG datasets.
+                                   feature='pcc', band='joint', method='surface_laplacian_filtering',
+                                   save=False, verbose=True, *, source_stage=None):
+    """Compute one-second connectivity from filtered FIFs or filter a source stage in memory."""
+    dataset = Validation.validate_dataset(dataset)
+    feature = Validation.validate_feature(feature)
+    bands = _requested_bands(dataset, band)
+    joint = band.lower() == "joint"
+    eeg_folder, feature_folder = _connectivity_folders(method)
+    if feature == "pcc":
+        calculate = compute_corr_matrices
+    elif feature == "plv":
+        calculate = compute_plv_matrices
+    else:
+        calculate = getattr(feature_engineering, f"compute_{feature}_matrices")
+    config = Validation.DATASET_INFO[dataset]
+    trial_seconds = config.get("trial_seconds")
 
-    Features:
-    - Computes connectivity matrices based on the selected feature and frequency band.
-    - Records total and average computation time.
-    - Optionally saves results in HDF5 format.
+    results = {}
+    for identifier in _recordings(dataset, subject_range, experiment_range):
+        start_time = time.perf_counter()
+        matrices = {}
+        metadata = {}
+        recording_info = None
+        if trial_seconds:
+            labels = utils_eeg_loading.read_mat_trial_labels(dataset, identifier)
+            classes = config["classes"]
+            if not labels.size or not np.isin(labels, list(classes)).all():
+                raise ValueError(f"Invalid trial labels for {dataset} {identifier}.")
 
-    Parameters:
-    - dataset (str): Dataset name ('SEED' or 'DREAMER').
-    - subject_range (range): Range of subject IDs (default: range(1, 2)).
-    - experiment_range (range): Range of experiment IDs (default: range(1, 2)).
-    - band (str): Frequency band ('delta', 'theta', 'alpha', 'beta', 'gamma', or 'joint').
-    - save (bool): Whether to save results (default: False).
-    - verbose (bool): Whether to print timing information (default: True).
+        filtered = None
+        if source_stage is not None:
+            filtered = filter_eeg_recording(dataset, identifier, verbose=verbose,
+                                            apply_filter=method, source_stage=source_stage)
+        for current_band in bands:
+            if filtered is None:
+                raw = read_eeg_filtered(dataset, identifier, current_band, "mne", eeg_folder)
+            else:
+                raw = filtered.pop(current_band.capitalize())
+            sampling_rate = raw.info["sfreq"]
+            band_info = (sampling_rate, raw.ch_names)
+            if recording_info is not None and recording_info != band_info:
+                raise ValueError(f"Sampling rate or channel order differs across bands for {identifier}.")
+            recording_info = band_info
+            data = raw.get_data()
+            if trial_seconds:
+                trial_samples = int(trial_seconds * sampling_rate)
+                start, stop = [int(seconds * sampling_rate) for seconds in config["window_interval"]]
+                if data.shape[1] != labels.size * trial_samples:
+                    raise ValueError(f"Sample count does not match trial labels for {identifier} {current_band}.")
+                trials = data.reshape(len(data), labels.size, trial_samples).transpose(1, 0, 2)
+                matrix = np.concatenate([
+                    calculate(trial[:, start:stop], sampling_rate, verbose=False, visualization=False)
+                    for trial in trials
+                ])
+                if not np.isfinite(matrix).all():
+                    raise ValueError(f"Non-finite {feature} values for {identifier} {current_band}.")
+                if not metadata:
+                    offsets = np.arange(*config["window_interval"])
+                    metadata = {
+                        "subject_id": utils_basic_reading.get_first_number(identifier),
+                        "session_id": utils_basic_reading.get_last_number(identifier),
+                        "sampling_rate_hz": sampling_rate,
+                        "window_seconds": 1,
+                        "class_names": np.asarray(list(classes.values()), dtype=h5py.string_dtype()),
+                        "source_class_codes": list(classes),
+                        "labels": np.repeat(labels.astype(int), len(offsets)),
+                        "trial_ids": np.repeat(np.arange(1, labels.size + 1), len(offsets)),
+                        "window_start_seconds": np.tile(offsets, labels.size),
+                        "channel_names": np.asarray(raw.ch_names, dtype=h5py.string_dtype()),
+                    }
+            else:
+                matrix = calculate(data, sampling_rate, verbose=verbose, visualization=False)
+            matrices[current_band] = matrix
+            del raw, data
 
-    Returns:
-    - dict: Dictionary containing computed functional connectivity matrices.
-    """
-
-    dataset = dataset.upper()
-    feature = feature.lower()
-    band = band.lower()
-    method = method.lower()
-
-    valid_datasets = {'SEED', 'DREAMER'}
-    valid_features = {'pcc', 'plv', 'mi', 'pli', 'wpli'}
-    valid_bands = {'joint', 'theta', 'delta', 'alpha', 'beta', 'gamma'}
-    valid_methods = {'surface_laplacian_filtering', 'spatio_spectral_decomposition'}
-    
-    if dataset not in valid_datasets:
-        raise ValueError(f"Invalid dataset '{dataset}'. Supported datasets: {valid_datasets}")
-    if feature not in valid_features:
-        raise ValueError(f"Invalid feature '{feature}'. Supported features: {valid_features}")
-    if band not in valid_bands:
-        raise ValueError(f"Invalid band '{band}'. Supported bands: {valid_bands}")
-    if method not in valid_methods:
-        raise ValueError(f"Invalid method '{method}'. Supported methods: {valid_methods}")
-
-    if method == 'surface_laplacian_filtering':
-        folder_name = 'Filtered_SLFed_EEG'
-        save_folder = 'functional_connectivity_slfed'
-    elif method == 'spatio_spectral_decomposition':
-        folder_name = 'Filtered_SSDed_EEG'
-        save_folder = 'functional_connectivity_ssded'
-
-    def eeg_loader(subject, experiment=None, folder_name='Filtered_SLFed_EEG'):
-        """Loads EEG data for a given subject and experiment."""
-        identifier = f"sub{subject}ex{experiment}" if dataset == 'SEED' else f"sub{subject}"
-        eeg_data = read_eeg_filtered(dataset, identifier, folder_name=folder_name)
-        return identifier, eeg_data
-
-    fc_matrices = {}
-    start_time = time.time()
-    total_experiment_time = 0
-    experiment_count = 0
-
-    if dataset == 'SEED': 
-        sampling_rate = 200
-        experiments = experiment_range
-    elif dataset == 'DREAMER':
-        sampling_rate = 128
-        experiments = [None]
-
-    for subject in subject_range:
-        for experiment in experiments:
-            experiment_start = time.time()
-            experiment_count += 1
-
-            identifier, eeg_data_filtered = eeg_loader(subject, experiment, folder_name)
-            bands_to_process = ['delta', 'theta', 'alpha', 'beta', 'gamma'] if band == 'joint' else [band]
-
-            fc_matrices[identifier] = {} if band == 'joint' else None
-
-            for current_band in bands_to_process:
-                data = np.array(eeg_data_filtered[current_band])
-                
-                if feature == 'pcc':
-                    result = compute_corr_matrices(data, sampling_rate)    
-                elif feature == 'plv':
-                    result = compute_plv_matrices(data, sampling_rate)
-                
-                if band == 'joint':
-                    fc_matrices[identifier][current_band] = result
-                else:
-                    fc_matrices[identifier] = result
-
-            experiment_duration = time.time() - experiment_start
-            total_experiment_time += experiment_duration
-
-            if verbose:
-                print(f"Experiment {identifier} completed in {experiment_duration:.2f} seconds")
-
-            if save:
-                save_results(dataset, feature, identifier, fc_matrices[identifier] if band == 'joint'
-                             else {band: fc_matrices[identifier]}, folder_name=save_folder)
-
-    total_time = time.time() - start_time
-    avg_experiment_time = total_experiment_time / experiment_count if experiment_count else 0
-
-    if verbose:
-        print(f"\nTotal time taken: {total_time:.2f} seconds")
-        print(f"Average time per experiment: {avg_experiment_time:.2f} seconds")
-
-    return None
-
-from utils import utils_visualization
-def compute_average_fcs(dataset, subjects=range(1, 2), experiments=range(1, 2), 
-                        feature='pcc', band='joint', filtering_method='surface_laplacian_filtering', # 'spatio_spectral_decomposition'
-                        in_file_type='.h5', 
-                        save=False, verbose=False, visualization=False):
-    """
-    Computes and optionally saves or visualizes the averaged functional connectivity matrices.
-
-    Parameters
-    ----------
-    dataset : str
-        Dataset name (e.g., 'seed').
-    subjects : iterable
-        List or range of subject indices.
-    experiments : iterable
-        List or range of experiment indices.
-    feature : str
-        Feature type, e.g., 'pcc', 'plv', 'pli'.
-    band : str
-        Frequency band or 'joint' for all bands.
-    in_file_type : str
-        Input file type, '.h5' or '.mat'.
-    out_file_type : str
-        Output file type, '.h5' or '.mat'.
-    save : bool
-        Whether to save the result.
-    verbose : bool
-        Whether to print verbose output.
-    visualization : bool
-        Whether to visualize the global averaged matrix.
-
-    Returns
-    -------
-    np.ndarray
-        The global averaged functional connectivity matrix.
-    """
-    assert filtering_method.lower() in {'surface_laplacian_filtering', 'spatio_spectral_decomposition'}, "Unsupported filtering method."
-    assert dataset.lower() in {'seed'}, "Unsupported dataset."
-    assert feature.lower() in {'pcc', 'plv', 'mi', 'pli', 'wpli'}, "Invalid feature."
-    assert band.lower() in {'joint', 'alpha', 'beta', 'gamma', 'delta', 'theta'}, "Invalid band."
-    assert in_file_type in {'.h5', '.mat'}, "Unsupported input file type."
-
-    if filtering_method.lower() == 'surface_laplacian_filtering':
-        read_folder = 'functional_connectivity_SLFed'
-        save_folder = 'functional_connectivity_SLFed'
-    elif filtering_method.lower() == 'spatio_spectral_decomposition':
-        read_folder = 'functional_connectivity_SSDed'
-        save_folder = 'functional_connectivity_SSDed'
-    
-    fcs_averaged_dict, fcs_averaged_dict_ = [], {'alpha': [], 'beta': [], 'gamma': [], 'delta': [], 'theta': []}
-    
-    for subject in subjects:
-        for experiment in experiments:
-            identifier = f"sub{subject}ex{experiment}"
-            if verbose:
-                print(f"Processing: {identifier}")
-            
-            features = read_fcs(dataset, identifier, feature, band, in_file_type, folder_name=read_folder)
-            
-            if band == 'joint':
-                try:
-                    avg_bands = [{"average": np.mean(features[b], axis=0), 
-                                  "band": b, "subject": subject, "experiment": experiment} 
-                                 for b in ['alpha', 'beta', 'gamma', 'delta', 'theta']]
-                    
-                    fcs_averaged_dict.append(avg_bands)
-                    for entry in avg_bands:                        
-                        fcs_averaged_dict_[entry["band"]].append(entry["average"])
-                    
-                    # Correct theta/delta swap if necessary
-                except KeyError:
-                    avg_bands = [{"average": np.mean(features[b], axis=0), 
-                                  "band": b, "subject": subject, "experiment": experiment} 
-                                 for b in ['alpha', 'beta', 'gamma']]
-                    
-                    fcs_averaged_dict.append(avg_bands)
-                    for entry in avg_bands:                        
-                        fcs_averaged_dict_[entry["band"]].append(entry["average"])
-
-    # Compute global average
-    try:
-        fcs_global_averaged = {b: np.mean(fcs_averaged_dict_[b], axis=0)
-                               for b in ['alpha', 'beta', 'gamma', 'delta', 'theta']}
-    except KeyError:
-        fcs_global_averaged = {b: np.mean(fcs_averaged_dict_[b], axis=0)
-                               for b in ['alpha', 'beta', 'gamma']}
-        
-    if visualization:
-        for fc in fcs_global_averaged.values():
-            utils_visualization.draw_projection(fc)
-
-    if save:
-        save_results(dataset, feature, f'global_averaged_{subject}_15', fcs_global_averaged, folder_name=save_folder)
-        
+        if save:
+            save_results(dataset, feature, identifier, matrices, feature_folder, metadata=metadata)
+        results[identifier] = matrices if joint else matrices[bands[0]]
         if verbose:
-            print("Results saved to .h5 and .mat")
+            print(f"{identifier} completed in {time.perf_counter() - start_time:.2f} seconds")
+    return results
 
-    return fcs_global_averaged, fcs_averaged_dict_
 
-# %%
-if __name__ == '__main__':
-    # %% Surface Laplacian Filtering
-    # slf eeg
-    # import h5py
-    # filter_eeg_and_save_circle('seed', subject_range=range(1,2), experiment_range=range(1,2), 
-    #                            verbose=True, save=False, apply_filter='surface_laplacian_filtering',
-    #                            kwargs={"dist": dist, "m": 4, "_lambda": 1e-4})
-    
-    # slf fns
-    # fc_matrices_circle_vc_filtered('seed', subject_range=range(1, 2), experiment_range=range(1, 4),
-    #                                 feature='plv', band='joint', method='surface_laplacian_filtering', save=False, verbose=True)
-    
-    # averaged fn
-    # compute_average_fcs('seed', range(1, 6), range(1, 4), 
-    #                     feature='plv', band='joint', filtering_method='surface_laplacian_filtering',
-    #                     in_file_type='.h5', 
-    #                     save=False, verbose=True, visualization=True)
-    
-    # %% Spatio Spectral Decomposition
-    # ssd eeg
-    # filter_eeg_and_save_circle('seed', subject_range=range(1,2), experiment_range=range(1,4), 
-    #                            verbose=True, save=False, apply_filter='spatio_spectral_decomposition')
-    
-    # ssd fns
-    fc_matrices_circle_vc_filtered('seed', subject_range=range(1, 16), experiment_range=range(1, 4),
-                                    feature='plv', band='joint', method='spatio_spectral_decomposition', save=True, verbose=True)
-    
-    # averaged fn
-    compute_average_fcs('seed', range(1, 6), range(1, 4), 
-                        feature='plv', band='joint', filtering_method='spatio_spectral_decomposition',
-                        in_file_type='.h5',
-                        save=True, verbose=True, visualization=True)
-    
-    compute_average_fcs('seed', range(1, 11), range(1, 4), 
-                        feature='plv', band='joint', filtering_method='spatio_spectral_decomposition',
-                        in_file_type='.h5',
-                        save=True, verbose=True, visualization=True)
-    
-    compute_average_fcs('seed', range(1, 16), range(1, 4), 
-                        feature='plv', band='joint', filtering_method='spatio_spectral_decomposition',
-                        in_file_type='.h5',
-                        save=True, verbose=True, visualization=True)
-    
-    # %% End Program
-    from cnn_val_circle import end_program_actions
-    end_program_actions(play_sound=True, shutdown=True, countdown_seconds=120)
+def compute_average_fcs(dataset, subjects=range(1, 2), experiments=range(1, 2),
+                        feature='pcc', band='joint', filtering_method='surface_laplacian_filtering',
+                        in_file_type='.h5', save=False, verbose=False, visualization=False):
+    """Average windows per recording, then weight each recording equally.
+
+    Use filtering_method=None to read the standard functional connectivity stage.
+    """
+    dataset = Validation.validate_dataset(dataset)
+    feature = Validation.validate_feature(feature)
+    bands = _requested_bands(dataset, band)
+    band = band.lower()
+    if filtering_method is None:
+        folder_name = "functional_connectivity"
+    else:
+        _, folder_name = _connectivity_folders(filtering_method)
+    subjects, experiments = tuple(subjects), tuple(experiments)
+    identifiers = _recordings(dataset, subjects, experiments)
+    if save:
+        output_id = _average_identifier(dataset, subjects, experiments)
+
+    by_band = {}
+    for identifier in identifiers:
+        if verbose:
+            print(f"Processing: {identifier}")
+        data = read_fcs(dataset, identifier, feature, band, in_file_type, folder_name)
+        if band != "joint":
+            data = {band: data}
+        available = [name for name in bands if name in data]
+        if not available or (by_band and set(available) != set(by_band)):
+            raise ValueError(f"Missing or inconsistent connectivity bands for {identifier}: {available}.")
+        for name in available:
+            matrix = np.asarray(data[name])
+            if matrix.ndim == 2 and matrix.shape[0] == matrix.shape[1] and matrix.size:
+                average = matrix
+            elif matrix.ndim == 3 and matrix.shape[1] == matrix.shape[2] and matrix.size:
+                average = matrix.mean(axis=0)
+            else:
+                raise ValueError(f"Invalid connectivity shape for {identifier} {name}: {matrix.shape}.")
+            if not np.isfinite(average).all():
+                raise ValueError(f"Non-finite connectivity average for {identifier} {name}.")
+            by_band.setdefault(name, []).append(average)
+
+    averaged = {name: np.mean(values, axis=0) for name, values in by_band.items()}
+    if visualization:
+        for matrix in averaged.values():
+            utils_visualization.draw_projection(matrix)
+    if save:
+        save_results(dataset, feature, output_id, averaged, folder_name)
+        if verbose:
+            folder = _filtered_feature_directory(dataset, feature, folder_name)
+            print(f"Saved {folder / (output_id + '.h5')}")
+    return averaged, by_band
+
+
+def compute_yi2014_averages(subjects=None):
+    """Save PCC and PLV averages for a Yi2014 subject range across all three stages."""
+    dataset = "yi2014"
+    if subjects is None:
+        subjects = range(1, Validation.DATASET_INFO[dataset]["subject_count"] + 1)
+    subjects = tuple(subjects)
+    for method in (None, "ssd", "slf"):
+        for feature in ("pcc", "plv"):
+            compute_average_fcs(dataset, subjects, (1,), feature=feature,
+                                filtering_method=method, save=True, verbose=True)
+
+
+def main():
+    """Save Yi2014 SSD/CSD PLV connectivity and full and development averages."""
+    dataset = "yi2014"
+    subjects = range(1, Validation.DATASET_INFO[dataset]["subject_count"] + 1)
+    sessions = (1,)
+
+    for method in ("ssd", "slf"):
+        for subject in subjects:
+            fc_matrices_circle_vc_filtered(
+                dataset,
+                subject_range=(subject,),
+                experiment_range=sessions,
+                feature="plv",
+                band="joint",
+                method=method,
+                save=True,
+                source_stage="eeg_preprocessed",
+            )
+
+    compute_yi2014_averages()
+    compute_yi2014_averages(range(1, 4))
+
+
+if __name__ == "__main__":
+    main()
